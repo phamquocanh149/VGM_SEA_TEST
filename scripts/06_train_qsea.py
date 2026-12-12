@@ -12,11 +12,11 @@ import torch
 
 from qsea.data.mmarco import load_split_bundle
 from qsea.data.schemas import OracleTargets
-from qsea.encoding.index import FaissIndex
+from qsea.encoding.index import load_corpus_index
 from qsea.models.qsea import GateVariant, QSEAModule
 from qsea.stage_a.alignment_space import AlignmentSpace
 from qsea.training.trainer import QSEATrainingDataset, TrainConfig, train_qsea
-from qsea.utils.io import EmbeddingStore, load_config, load_json, save_json
+from qsea.utils.io import EmbeddingStore, ShardedEmbeddingStore, load_config, load_json, save_json
 
 
 def resolve_gate_modes(config: dict[str, Any], gate_mode_arg: str | None = None) -> list[GateVariant]:
@@ -72,7 +72,9 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
     out_root = Path(config["output_dir"])
     mcfg = config["model"]
     tg_cfg = mcfg.get("two_gate", {})
-    index_type = str(config.get("encoding", {}).get("index_type", "flat_ip"))
+    enc_cfg = config.get("encoding", {})
+    index_type = str(enc_cfg.get("index_type", "flat_ip"))
+    dropout = float(mcfg.get("dropout", 0.0))
     seeds = [int(s) for s in config.get("seeds", [42, 123, 2026])]
     gate_modes = resolve_gate_modes(config, gate_mode_arg=gate_mode)
 
@@ -89,15 +91,32 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
             if dev_oracle_path.exists()
             else None
         )
-        corpus_store = EmbeddingStore.load(emb_dir, "corpus", mmap_mode="r")
-        index = FaissIndex.from_embeddings(
-            corpus_store.embeddings, doc_ids=corpus_store.ids, index_type=index_type
+        index, raw_corpus_store = load_corpus_index(
+            emb_dir=emb_dir,
+            index_type=index_type,
+            corpus_cache_dir=enc_cfg.get("corpus_cache_dir"),
+            device=enc_cfg.get("device"),
+            doc_chunk_size=int(enc_cfg.get("search_doc_chunk_size", 100_000)),
         )
 
         e_tr = EmbeddingStore.load(emb_dir, "queries_src_train", mmap_mode="r")
         z_tr = EmbeddingStore.load(emb_dir, "queries_en_train", mmap_mode="r")
         e_dv = EmbeddingStore.load(emb_dir, "queries_src_dev", mmap_mode="r")
         hn_train = load_json(lang_dir / "hard_negatives_train.json")["query_to_negatives"]
+
+        if isinstance(raw_corpus_store, ShardedEmbeddingStore):
+            needed = set()
+            for qid in e_tr.ids:
+                needed.update(bundle.qrels.get(qid, ()))
+                needed.update(hn_train.get(qid, ()))
+            corpus_store = raw_corpus_store.extract_subset(
+                needed_doc_ids=needed,
+                dtype=np.float32,
+                cache_dir=emb_dir,
+                cache_prefix="active_corpus_subset",
+            )
+        else:
+            corpus_store = raw_corpus_store
 
         train_ds = QSEATrainingDataset(
             query_ids=e_tr.ids,
@@ -130,6 +149,7 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
                     gate_r_threshold=float(tg_cfg.get("gate_r_threshold", 0.0))
                     if mode == "two_gate"
                     else None,
+                    dropout=dropout,
                 )
                 result = train_qsea(
                     model=model,
@@ -152,6 +172,7 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
                         "gate_threshold": float(result.extra.get("tuned_gate_threshold", 0.0)),
                         "gate_g_threshold": float(result.extra.get("tuned_gate_g_threshold", 0.0)),
                         "gate_r_threshold": float(result.extra.get("tuned_gate_r_threshold", 0.0)),
+                        "dropout": dropout,
                         "trainable_params": result.model.count_trainable_parameters(),
                         "best_dev_metric": result.best_dev_metric,
                         "best_epoch": result.best_epoch,

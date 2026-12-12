@@ -244,3 +244,70 @@ def test_gpu_config_and_gitignore_rules() -> None:
     assert cfg["data"]["mine_min_rank"] == 5
     assert cfg["model"]["gate_modes"] == ["single_gate", "two_gate"]
     assert len(cfg["seeds"]) == 3
+
+    full_cfg = load_config(repo_root / "configs" / "mmarco_e5_full_colab_l4.yaml")
+    assert full_cfg["backbone"] == "intfloat/multilingual-e5-large"
+    assert full_cfg["data"]["split_mode"] == "official_train_dev"
+    assert full_cfg["data"]["corpus_size"] is None
+    assert full_cfg["encoding"]["sharded"] is True
+    assert full_cfg["encoding"]["index_type"] == "chunked_exact_gpu"
+    assert full_cfg["model"]["dropout"] == pytest.approx(0.1)
+    assert full_cfg["model"]["gate_modes"] == ["single_gate", "two_gate"]
+
+
+def test_sharded_store_exact_chunked_search_and_dropout_param_count(tmp_path: Path) -> None:
+    from qsea.encoding.index import ShardedCorpusIndex
+    from qsea.utils.io import ShardedEmbeddingStore
+    from qsea.utils.math_ops import safe_l2_norm
+
+    # Verify dropout adds 0 trainable parameters (exact 279,105 & 279,362 preserved)
+    sg = QSEAModule(dim=1024, hidden_dim=256, rank=32, variant="single_gate", dropout=0.1)
+    tg = QSEAModule(dim=1024, hidden_dim=256, rank=32, variant="two_gate", dropout=0.1)
+    assert sg.count_trainable_parameters() == 279_105
+    assert tg.count_trainable_parameters() == 279_362
+
+    # Build 3 FP16 shards and verify ShardedCorpusIndex == FaissIndex(flat_ip) exactly
+    rng = np.random.default_rng(123)
+    n_docs, dim = 250, 32
+    docs_fp16 = safe_l2_norm(rng.standard_normal((n_docs, dim))).astype(np.float16)
+    doc_ids = [f"p_{i:05d}" for i in range(n_docs)]
+    queries = safe_l2_norm(rng.standard_normal((15, dim))).astype(np.float32)
+
+    shards_dir = tmp_path / "corpus_shards"
+    infos = []
+    for sidx, start in enumerate(range(0, n_docs, 90)):
+        end = min(n_docs, start + 90)
+        info = ShardedEmbeddingStore.write_shard_atomic(
+            shards_dir, sidx, docs_fp16[start:end], doc_ids[start:end], dtype=np.float16
+        )
+        assert ShardedEmbeddingStore.is_shard_done(shards_dir, sidx)
+        infos.append(info)
+    store = ShardedEmbeddingStore.finalize_manifest(
+        shards_dir, infos, backbone="test", shard_size=90
+    )
+    assert store.total_rows == n_docs
+    assert store.num_shards == 3
+
+    # Exact chunked search vs flat_ip over identical FP16 vectors
+    flat_idx = FaissIndex.from_embeddings(docs_fp16, doc_ids=doc_ids, index_type="flat_ip")
+    sharded_idx = ShardedCorpusIndex(store, device="cpu", doc_chunk_size=40)
+
+    s_flat, ids_flat = flat_idx.search_ids(queries, top_k=20)
+    s_shard, ids_shard = sharded_idx.search_ids(queries, top_k=20)
+    assert ids_shard == ids_flat
+    np.testing.assert_allclose(s_shard, s_flat, atol=1e-5)
+
+    # Verify sq_fp16 FAISS index builds and searches cleanly
+    sq_idx = FaissIndex.from_embeddings(docs_fp16, doc_ids=doc_ids, index_type="sq_fp16")
+    _, ids_sq = sq_idx.search_ids(queries, top_k=10)
+    assert len(ids_sq) == len(queries) and len(ids_sq[0]) == 10
+
+    # Verify active-doc subset extraction
+    needed = ["p_00003", "p_00105", "p_00249"]
+    sub = store.extract_subset(needed, dtype=np.float32, cache_dir=tmp_path / "sub_cache")
+    for pid in needed:
+        orig_i = doc_ids.index(pid)
+        np.testing.assert_allclose(
+            sub.get_by_ids([pid])[0], docs_fp16[orig_i].astype(np.float32), atol=1e-4
+        )
+    sub.close()

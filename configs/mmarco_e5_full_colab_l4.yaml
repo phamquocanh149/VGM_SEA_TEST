@@ -1,0 +1,119 @@
+experiment_name: qsea_mmarco_e5_full_colab_l4
+output_dir: outputs/mmarco_e5_full_colab_l4
+mode: mmarco
+backbone: intfloat/multilingual-e5-large
+# Start with Vietnamese ('vi'); to extend to Japanese & Arabic, add 'ja' and 'ar' below.
+# All languages automatically reuse `encoding.corpus_cache_dir` (the ~18.1 GB FP16 English corpus shards)
+# so the 8.84M English passages only ever need to be encoded ONCE.
+languages:
+  - vi
+  # - ja
+  # - ar
+seeds:
+  - 42
+  - 123
+  - 2026
+
+# Full mMARCO (~8.84M English passages) on Google Colab NVIDIA L4 (24 GB VRAM)
+data:
+  dataset_name: unicamp-dl/mmarco
+  split_mode: "official_train_dev"
+  queries_split: dev.small
+  download_full_collection_tsv: true
+  # Trade-off for official train queries:
+  # - n_train: 50000 (~30-45s query encode, ~1-2 min GPU hard-neg mining, <1 GB Stage C RAM, strong SVD & MLP fit)
+  # - n_train: null  (all ~398k eligible train queries in triples.train.ids.small.tsv; ~5 min query encode,
+  #                   ~10-15 min mining, ~3-5 GB active-doc subset cache)
+  n_train: 50000
+  # Setting n_dev: null and n_test: null splits ALL 6,980 official dev.small queries 50/50
+  # into strictly disjoint dev (3,490) and test (3,490) by original query_id.
+  n_dev: null
+  n_test: null
+  # corpus_size: null (or "full") encodes ALL ~8.84M English MS MARCO passages via resumable shards.
+  corpus_size: null
+  corpus_seed: 42
+  hard_negatives_k: 16
+  mine_top_k: 100
+  mine_min_rank: 5
+  # Keep dev hard negatives strictly for offline Stage 05 feasibility diagnostics (never used in Stage A or training)
+  mine_dev_for_diagnostics: true
+
+encoding:
+  device: cuda
+  dtype: float16
+  fp16_inference: true
+  fp16_autocast: true
+  # NVIDIA L4 (Ada Lovelace SM 8.9) natively accelerates bf16 Tensor Cores without FP16 overflow risk
+  autocast_dtype: bf16
+  batch_size_passages: 128
+  batch_size_queries: 256
+  max_length_query: 128
+  max_length_doc: 256
+  # Resumable sharded corpus encoding (45 shards x 200k passages = ~409 MB FP16/shard, ~18.1 GB total)
+  sharded: true
+  shard_size: 200000
+  resume: true
+  corpus_cache_dir: outputs/mmarco_e5_full_colab_l4/shared_corpus_shards
+  # Optional: set via notebook/CLI or directly to Google Drive path for per-shard disconnect protection:
+  # sync_dir: /content/drive/MyDrive/QSEA_Full_mMARCO/shared_corpus_shards
+  sync_dir: null
+  # Exact chunked FP16->FP32 GPU search over memmap shards (<1.5 GB RAM, <1.5 GB VRAM, 100% exact, identical across all baselines).
+  # Alternative in-RAM option: index_type: sq_fp16 (~18.1 GB RAM).
+  index_type: chunked_exact_gpu
+  search_doc_chunk_size: 100000
+
+stage_a:
+  rank: 32
+  rank_sweep:
+    - 8
+    - 16
+    - 32
+    - 64
+  use_mean_shift: true
+
+stage_b:
+  oracle_type: linear
+  oracle_types:
+    - linear
+    - cosine_greedy
+  max_k: null
+
+model:
+  hidden_dim: 256
+  dropout: 0.1
+  variant: single_gate
+  gate_modes:
+    - single_gate
+    - two_gate
+  gate_threshold: 0.0
+  tune_gate_threshold: true
+  two_gate:
+    gate_g_threshold: 0.0
+    gate_r_threshold: 0.0
+    gate_g_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.5]
+    gate_r_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.5]
+
+loss:
+  temperature: 0.05
+  lambda_en: 0.2
+  lambda_coef: 0.5
+  lambda_sel: 0.5
+  lambda_reg: 0.05
+  eta_sparsity: 0.1
+  lambda_margin: 0.0
+
+training:
+  lr: 0.0003
+  weight_decay: 0.01
+  batch_size: 128
+  warmup_epochs: 2
+  joint_epochs: 20
+  early_stopping_patience: 5
+  primary_metric: mrr@10
+  device: cuda
+
+evaluation:
+  top_k: 100
+  n_bootstrap: 10000
+  harm_delta: 0.0
+  alpha: 0.05

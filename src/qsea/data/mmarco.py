@@ -100,12 +100,70 @@ def download_mmarco_queries_and_qrels(
     return src_path, en_path, qrels_path
 
 
+def iter_tsv_shards(
+    source_path_or_url: str | Path,
+    shard_size: int = 200_000,
+):
+    """Stream a 2-column TSV (id \\t text) from local disk or HTTP URL in constant-RAM shards.
+
+    Yields `(shard_idx, doc_ids, doc_texts)` with at most `shard_size` rows in memory.
+    """
+    src = str(source_path_or_url)
+    is_url = src.startswith("http://") or src.startswith("https://")
+    shard_idx = 0
+    doc_ids: list[str] = []
+    doc_texts: list[str] = []
+
+    if is_url:
+        req = urllib.request.Request(src, headers={"User-Agent": "q-sea-sharded/0.1"})
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            for raw_line in resp:
+                tab_idx = raw_line.find(b"\t")
+                if tab_idx <= 0:
+                    continue
+                pid = raw_line[:tab_idx].decode("utf-8", errors="ignore").strip()
+                txt = (
+                    raw_line[tab_idx + 1 :]
+                    .decode("utf-8", errors="replace")
+                    .replace("\t", " ")
+                    .replace("\r", " ")
+                    .replace("\n", " ")
+                    .strip()
+                )
+                doc_ids.append(pid)
+                doc_texts.append(txt)
+                if len(doc_ids) >= shard_size:
+                    yield shard_idx, doc_ids, doc_texts
+                    shard_idx += 1
+                    doc_ids = []
+                    doc_texts = []
+    else:
+        with open(src, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.rstrip("\r\n")
+                if not line:
+                    continue
+                parts = line.split("\t", 1)
+                if len(parts) != 2:
+                    continue
+                doc_ids.append(parts[0].strip())
+                doc_texts.append(parts[1].strip())
+                if len(doc_ids) >= shard_size:
+                    yield shard_idx, doc_ids, doc_texts
+                    shard_idx += 1
+                    doc_ids = []
+                    doc_texts = []
+
+    if doc_ids:
+        yield shard_idx, doc_ids, doc_texts
+
+
 def load_mmarco_official_train_dev_bundle(
     lang: str,
     backbone: str,
-    n_train: int,
-    n_dev: int,
-    n_test: int,
+    n_train: int | None,
+    n_dev: int | None,
+    n_test: int | None,
     seed: int = 42,
     hf_dataset_name: str = "unicamp-dl/mmarco",
     dev_queries_split: str = "dev.small",
@@ -113,9 +171,9 @@ def load_mmarco_official_train_dev_bundle(
 ) -> SplitBundle:
     """Load official mMARCO train queries for `train` and official dev queries split into `dev`/`test`.
 
-    Guarantees strict disjointness across train, dev, and test query IDs before mining/SVD.
-    Train positives are extracted by streaming `data/triples.train.ids.small.tsv` until enough
-    train queries with positive passage IDs are collected (avoiding full file downloads).
+    - If `n_dev` and `n_test` are None, splits ALL official `dev.small` queries 50/50 by `query_id`.
+    - If `n_train` is None, uses all eligible official train queries found in `triples.train.ids.small.tsv`.
+    - Strictly excludes ALL official dev query IDs from `train` to guarantee zero leakage.
     """
     from huggingface_hub import hf_hub_download, hf_hub_url
 
@@ -131,7 +189,17 @@ def load_mmarco_official_train_dev_bundle(
         queries_split=dev_queries_split,
         cache_dir=cache_dir,
     )
-    dev_needed = int(n_dev) + int(n_test)
+    all_dev_source_ids = {p.query_id for p in dev_pairs}
+    if n_dev is None and n_test is None:
+        eff_dev = len(dev_pairs) // 2
+        eff_test = len(dev_pairs) - eff_dev
+    elif n_dev is not None and n_test is not None:
+        eff_dev = int(n_dev)
+        eff_test = int(n_test)
+    else:
+        raise ValueError("Specify both n_dev and n_test, or leave both null for full 50/50 dev.small split.")
+
+    dev_needed = eff_dev + eff_test
     if len(dev_pairs) < dev_needed:
         raise ValueError(
             f"Requested n_dev+n_test={dev_needed}, but only {len(dev_pairs)} dev pairs available."
@@ -139,9 +207,8 @@ def load_mmarco_official_train_dev_bundle(
     dev_pairs.sort(key=lambda p: p.query_id)
     rng = np.random.default_rng(seed)
     dev_perm = rng.permutation(len(dev_pairs))[:dev_needed]
-    dev_sel = [dev_pairs[int(i)] for i in dev_perm[:n_dev]]
-    test_sel = [dev_pairs[int(i)] for i in dev_perm[n_dev:dev_needed]]
-    heldout_ids = {p.query_id for p in dev_sel} | {p.query_id for p in test_sel}
+    dev_sel = [dev_pairs[int(i)] for i in dev_perm[:eff_dev]]
+    test_sel = [dev_pairs[int(i)] for i in dev_perm[eff_dev:dev_needed]]
 
     # 2. Official train queries + streamed train positive qrels from triples.train.ids.small.tsv
     tr_src_path = Path(
@@ -152,18 +219,20 @@ def load_mmarco_official_train_dev_bundle(
     )
     tr_src_map = load_tsv_id_text(tr_src_path)
     tr_en_map = load_tsv_id_text(tr_en_path)
-    eligible_train_ids = set(tr_src_map.keys()).intersection(tr_en_map.keys()) - heldout_ids
+    # Exclude ALL official dev.small query IDs from train (stronger than excluding only sampled subset)
+    eligible_train_ids = set(tr_src_map.keys()).intersection(tr_en_map.keys()) - all_dev_source_ids
 
     triples_url = hf_hub_url(
         repo_id=hf_dataset_name,
         filename="data/triples.train.ids.small.tsv",
         repo_type="dataset",
     )
-    # Stream triples until we have a rich pool (2x n_train) of valid train queries with positives
-    target_pool = max(int(n_train) * 2, int(n_train) + 1000)
+    target_pool = (
+        max(int(n_train) * 2, int(n_train) + 1000) if n_train is not None else None
+    )
     train_qrels_pool: dict[str, list[str]] = {}
     req = urllib.request.Request(triples_url, headers={"User-Agent": "q-sea-gpu/0.1"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with urllib.request.urlopen(req, timeout=180) as resp:
         for raw_line in resp:
             parts = raw_line.decode("utf-8", errors="ignore").strip().split("\t")
             if len(parts) < 2:
@@ -176,16 +245,17 @@ def load_mmarco_official_train_dev_bundle(
             pos_list = train_qrels_pool.setdefault(qid, [])
             if pos_pid not in pos_list:
                 pos_list.append(pos_pid)
-            if len(train_qrels_pool) >= target_pool:
+            if target_pool is not None and len(train_qrels_pool) >= target_pool:
                 break
 
-    if len(train_qrels_pool) < int(n_train):
+    eff_train = len(train_qrels_pool) if n_train is None else int(n_train)
+    if len(train_qrels_pool) < eff_train:
         raise ValueError(
-            f"Requested n_train={n_train}, but only {len(train_qrels_pool)} eligible train queries found."
+            f"Requested n_train={eff_train}, but only {len(train_qrels_pool)} eligible train queries found."
         )
 
     sorted_train_pool = sorted(train_qrels_pool.keys())
-    train_perm = rng.permutation(len(sorted_train_pool))[:n_train]
+    train_perm = rng.permutation(len(sorted_train_pool))[:eff_train]
     train_ids = [sorted_train_pool[int(i)] for i in train_perm]
     dev_ids = [p.query_id for p in dev_sel]
     test_ids = [p.query_id for p in test_sel]
@@ -216,9 +286,9 @@ def load_mmarco_official_train_dev_bundle(
         metadata={
             "split_mode": "official_train_dev",
             "split_seed": seed,
-            "n_train": int(n_train),
-            "n_dev": int(n_dev),
-            "n_test": int(n_test),
+            "n_train": eff_train,
+            "n_dev": eff_dev,
+            "n_test": eff_test,
         },
     )
 

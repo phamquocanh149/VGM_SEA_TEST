@@ -12,7 +12,7 @@ import torch
 
 from qsea.data.mmarco import load_split_bundle
 from qsea.data.schemas import OracleTargets
-from qsea.encoding.index import FaissIndex
+from qsea.encoding.index import load_corpus_index
 from qsea.models.baselines import (
     DirectResidualMLP,
     LearningToSelectAdapter,
@@ -32,7 +32,7 @@ from qsea.training.trainer import (
     train_qsea,
     tune_global_shift_alpha,
 )
-from qsea.utils.io import EmbeddingStore, load_config, load_json
+from qsea.utils.io import EmbeddingStore, ShardedEmbeddingStore, load_config, load_json
 
 
 def _make_train_config(config: dict[str, Any], seed: int) -> TrainConfig:
@@ -65,7 +65,8 @@ def _make_train_config(config: dict[str, Any], seed: int) -> TrainConfig:
 def run_train_baselines(config: dict[str, Any]) -> None:
     out_root = Path(config["output_dir"])
     mcfg = config["model"]
-    index_type = str(config.get("encoding", {}).get("index_type", "flat_ip"))
+    enc_cfg = config.get("encoding", {})
+    index_type = str(enc_cfg.get("index_type", "flat_ip"))
     seeds = [int(s) for s in config.get("seeds", [42, 123, 2026])]
     primary_metric = str(config["training"].get("primary_metric", "mrr@10"))
 
@@ -78,15 +79,32 @@ def run_train_baselines(config: dict[str, Any]) -> None:
         bundle = load_split_bundle(lang_dir / "splits.json")
         space = AlignmentSpace.load(lang_dir / "stage_a")
         oracle_train = OracleTargets.load(str(lang_dir / "stage_b_train"))
-        corpus_store = EmbeddingStore.load(emb_dir, "corpus", mmap_mode="r")
-        index = FaissIndex.from_embeddings(
-            corpus_store.embeddings, doc_ids=corpus_store.ids, index_type=index_type
+        index, raw_corpus_store = load_corpus_index(
+            emb_dir=emb_dir,
+            index_type=index_type,
+            corpus_cache_dir=enc_cfg.get("corpus_cache_dir"),
+            device=enc_cfg.get("device"),
+            doc_chunk_size=int(enc_cfg.get("search_doc_chunk_size", 100_000)),
         )
 
         e_tr = EmbeddingStore.load(emb_dir, "queries_src_train", mmap_mode="r")
         z_tr = EmbeddingStore.load(emb_dir, "queries_en_train", mmap_mode="r")
         e_dv = EmbeddingStore.load(emb_dir, "queries_src_dev", mmap_mode="r")
         hn_train = load_json(lang_dir / "hard_negatives_train.json")["query_to_negatives"]
+
+        if isinstance(raw_corpus_store, ShardedEmbeddingStore):
+            needed = set()
+            for qid in e_tr.ids:
+                needed.update(bundle.qrels.get(qid, ()))
+                needed.update(hn_train.get(qid, ()))
+            corpus_store = raw_corpus_store.extract_subset(
+                needed_doc_ids=needed,
+                dtype=np.float32,
+                cache_dir=emb_dir,
+                cache_prefix="active_corpus_subset",
+            )
+        else:
+            corpus_store = raw_corpus_store
 
         e_tr_np = np.asarray(e_tr.embeddings, dtype=np.float32)
         z_tr_np = np.asarray(z_tr.embeddings, dtype=np.float32)

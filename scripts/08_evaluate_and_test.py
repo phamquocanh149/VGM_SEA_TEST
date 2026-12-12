@@ -12,7 +12,7 @@ import torch
 
 from qsea.data.mmarco import load_split_bundle
 from qsea.data.schemas import OracleTargets
-from qsea.encoding.index import FaissIndex
+from qsea.encoding.index import FaissIndex, load_corpus_index
 from qsea.evaluation.metrics import (
     compute_alignment_diagnostics,
     compute_qsea_gate_and_mask_diagnostics,
@@ -59,6 +59,7 @@ def _load_qsea(ckpt_path: Path, space: AlignmentSpace) -> QSEAModule:
         gate_threshold=float(payload.get("gate_threshold", 0.0)),
         gate_g_threshold=float(payload.get("gate_g_threshold", payload.get("gate_threshold", 0.0))),
         gate_r_threshold=float(payload.get("gate_r_threshold", payload.get("gate_threshold", 0.0))),
+        dropout=float(payload.get("dropout", 0.0)),
     )
     model.load_state_dict(payload["state_dict"])
     model.eval()
@@ -181,9 +182,13 @@ def run_evaluation(config: dict[str, Any], gate_mode: str | None = None) -> dict
         ckpt_root = lang_dir / "checkpoints"
         bundle = load_split_bundle(lang_dir / "splits.json")
         space = AlignmentSpace.load(lang_dir / "stage_a")
-        corpus_store = EmbeddingStore.load(emb_dir, "corpus", mmap_mode="r")
-        index = FaissIndex.from_embeddings(
-            corpus_store.embeddings, doc_ids=corpus_store.ids, index_type=index_type
+        enc_cfg = config.get("encoding", {})
+        index, corpus_store = load_corpus_index(
+            emb_dir=emb_dir,
+            index_type=index_type,
+            corpus_cache_dir=enc_cfg.get("corpus_cache_dir"),
+            device=enc_cfg.get("device"),
+            doc_chunk_size=int(enc_cfg.get("search_doc_chunk_size", 100_000)),
         )
 
         e_te_store = EmbeddingStore.load(emb_dir, "queries_src_test", mmap_mode="r")

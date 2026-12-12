@@ -75,6 +75,7 @@ class QSEAModule(BaseQueryAligner):
         gate_threshold: float = 0.0,
         gate_g_threshold: float | None = None,
         gate_r_threshold: float | None = None,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         if variant not in ("single_gate", "two_gate", "no_gate"):
@@ -84,6 +85,7 @@ class QSEAModule(BaseQueryAligner):
         self.hidden_dim = int(hidden_dim)
         self.rank = int(rank)
         self.variant: GateVariant = variant
+        self.dropout_rate = float(dropout)
         self.gate_threshold = float(gate_threshold)
         self.gate_g_threshold = (
             float(gate_threshold) if gate_g_threshold is None else float(gate_g_threshold)
@@ -113,8 +115,9 @@ class QSEAModule(BaseQueryAligner):
             )
         self.register_buffer("u_r", u_r_tensor)
 
-        # Shared MLP D -> h
+        # Shared MLP D -> h (+ optional dropout, 0 trainable parameters)
         self.shared = nn.Linear(self.dim, self.hidden_dim, bias=True)
+        self.dropout = nn.Dropout(p=self.dropout_rate) if self.dropout_rate > 0.0 else nn.Identity()
 
         # Coefficient and selection mask heads
         self.coef_head = nn.Linear(self.hidden_dim, self.rank, bias=True)
@@ -172,7 +175,7 @@ class QSEAModule(BaseQueryAligner):
     ) -> QSEAOutput:
         """Run Q-SEA forward pass returning aligned embeddings and intermediate heads."""
         e_unit = safe_l2_norm(e, eps=EPS)
-        h = F.gelu(self.shared(e_unit))
+        h = self.dropout(F.gelu(self.shared(e_unit)))
 
         a = self.coef_head(h)  # (B, r)
         m_logits = self.mask_head(h)  # (B, r)

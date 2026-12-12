@@ -3,6 +3,7 @@
 from qsea.utils.io import (
     DataLeakageError,
     EmbeddingStore,
+    ShardedEmbeddingStore,
     build_manifest,
     compute_id_list_hash,
     load_config,

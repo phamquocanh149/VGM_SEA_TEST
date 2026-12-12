@@ -10,13 +10,30 @@ from typing import Any
 import numpy as np
 
 from qsea.data.mmarco import load_split_bundle
+from qsea.encoding.index import load_corpus_index
 from qsea.stage_a.alignment_space import AlignmentSpace
 from qsea.stage_b.oracle import build_oracle_targets
-from qsea.utils.io import EmbeddingStore, load_config, load_json
+from qsea.utils.io import EmbeddingStore, ShardedEmbeddingStore, load_config, load_json
+
+
+def _load_active_doc_store(
+    emb_dir: Path,
+    corpus_store: EmbeddingStore | ShardedEmbeddingStore,
+    needed_doc_ids: set[str],
+) -> EmbeddingStore:
+    if isinstance(corpus_store, ShardedEmbeddingStore):
+        return corpus_store.extract_subset(
+            needed_doc_ids=needed_doc_ids,
+            dtype=np.float32,
+            cache_dir=emb_dir,
+            cache_prefix="active_corpus_subset",
+        )
+    return corpus_store
 
 
 def run_build_stage_b(config: dict[str, Any]) -> None:
     out_root = Path(config["output_dir"])
+    enc_cfg = config.get("encoding", {})
     sb_cfg = config["stage_b"]
     primary_oracle = str(sb_cfg.get("oracle_type", "linear"))
     oracle_types = [str(x) for x in sb_cfg.get("oracle_types", [primary_oracle])]
@@ -29,7 +46,24 @@ def run_build_stage_b(config: dict[str, Any]) -> None:
         emb_dir = lang_dir / "embeddings"
         bundle = load_split_bundle(lang_dir / "splits.json")
         space = AlignmentSpace.load(lang_dir / "stage_a")
-        corpus_store = EmbeddingStore.load(emb_dir, "corpus", mmap_mode="r")
+        _, raw_corpus_store = load_corpus_index(
+            emb_dir=emb_dir,
+            index_type=str(enc_cfg.get("index_type", "flat_ip")),
+            corpus_cache_dir=enc_cfg.get("corpus_cache_dir"),
+            device=enc_cfg.get("device"),
+        )
+
+        # Collect all needed doc IDs (positives + train/dev hard negatives) so 8.84M stays <1 GB RAM
+        needed_docs: set[str] = set()
+        for split in ("train", "dev"):
+            hn_path = lang_dir / f"hard_negatives_{split}.json"
+            if hn_path.exists():
+                hn_map = load_json(hn_path)["query_to_negatives"]
+                for qid, negs in hn_map.items():
+                    needed_docs.update(negs)
+                    needed_docs.update(bundle.qrels.get(qid, ()))
+
+        doc_store = _load_active_doc_store(emb_dir, raw_corpus_store, needed_docs)
 
         for split in ("train", "dev"):
             hn_path = lang_dir / f"hard_negatives_{split}.json"
@@ -49,8 +83,8 @@ def run_build_stage_b(config: dict[str, Any]) -> None:
                     z_en=z_arr,
                     qrels=bundle.qrels,
                     hard_negatives=hn_payload["query_to_negatives"],
-                    doc_id_to_idx=corpus_store.id_to_idx,
-                    corpus_embeddings=corpus_store.embeddings,
+                    doc_id_to_idx=doc_store.id_to_idx,
+                    corpus_embeddings=doc_store.embeddings,
                     alignment_space=space,
                     oracle_type=otype,  # type: ignore[arg-type]
                     max_k=max_k,
@@ -64,7 +98,8 @@ def run_build_stage_b(config: dict[str, Any]) -> None:
                 )
             e_store.close()
             z_store.close()
-        corpus_store.close()
+        doc_store.close()
+        raw_corpus_store.close()
 
 
 def main() -> None:

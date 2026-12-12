@@ -91,9 +91,9 @@ def run_prepare_data(config: dict[str, Any]) -> None:
                 bundle = load_mmarco_official_train_dev_bundle(
                     lang=lang,
                     backbone=backbone,
-                    n_train=int(dcfg["n_train"]),
-                    n_dev=int(dcfg["n_dev"]),
-                    n_test=int(dcfg["n_test"]),
+                    n_train=int(dcfg["n_train"]) if dcfg.get("n_train") is not None else None,
+                    n_dev=int(dcfg["n_dev"]) if dcfg.get("n_dev") is not None else None,
+                    n_test=int(dcfg["n_test"]) if dcfg.get("n_test") is not None else None,
                     seed=lang_seed,
                     hf_dataset_name=str(dcfg.get("dataset_name", "unicamp-dl/mmarco")),
                     dev_queries_split=str(dcfg.get("queries_split", "dev.small")),
@@ -110,7 +110,7 @@ def run_prepare_data(config: dict[str, Any]) -> None:
                     cache_dir=dcfg.get("hf_cache_dir"),
                     max_queries=dcfg.get("max_queries"),
                 )
-                if all(k in dcfg for k in ("n_train", "n_dev", "n_test")):
+                if all(dcfg.get(k) is not None for k in ("n_train", "n_dev", "n_test")):
                     bundle = split_query_pairs_by_counts(
                         pairs=pairs,
                         backbone=backbone,
@@ -136,30 +136,37 @@ def run_prepare_data(config: dict[str, Any]) -> None:
 
             corpus_meta: dict[str, Any] = {}
             corpus_ids: list[str] = []
-            corpus_tsv_path: Path | None = None
-            target_corpus_size = dcfg.get("corpus_size", dcfg.get("pilot_corpus_size"))
+            corpus_map: dict[str, str] = {}
+            raw_corpus_size = dcfg.get("corpus_size", dcfg.get("pilot_corpus_size"))
+            is_full_corpus = raw_corpus_size is None or str(raw_corpus_size).lower() == "full"
 
-            if target_corpus_size is not None:
+            if not is_full_corpus:
                 pilot_tsv = lang_dir / "pilot_corpus.tsv"
                 corpus_seed = int(dcfg.get("corpus_seed", lang_seed))
                 corpus_meta = stream_mmarco_pilot_corpus(
                     required_positive_ids=required_pos_ids,
-                    target_corpus_size=int(target_corpus_size),
+                    target_corpus_size=int(raw_corpus_size),
                     output_tsv_path=pilot_tsv,
                     corpus_seed=corpus_seed,
                     hf_dataset_name=str(dcfg.get("dataset_name", "unicamp-dl/mmarco")),
                 )
-                corpus_tsv_path = pilot_tsv
                 corpus_map = load_tsv_id_text(pilot_tsv)
                 corpus_ids = sorted(corpus_map.keys())
                 bundle.metadata["corpus_tsv_path"] = str(pilot_tsv)
+                bundle.metadata["corpus_mode"] = "subset"
                 bundle.metadata["corpus_meta"] = corpus_meta
-            elif dcfg.get("corpus_tsv_path"):
-                corpus_tsv_path = Path(dcfg["corpus_tsv_path"])
-                corpus_map = load_tsv_id_text(corpus_tsv_path)
-                corpus_ids = sorted(corpus_map.keys())
             else:
-                corpus_map = {}
+                # Full ~8.84M MS MARCO corpus: NEVER load all strings into RAM!
+                bundle.metadata["corpus_mode"] = "full"
+                if dcfg.get("corpus_tsv_path"):
+                    bundle.metadata["corpus_tsv_path"] = str(dcfg["corpus_tsv_path"])
+                corpus_meta = {
+                    "corpus_mode": "full",
+                    "source_repo": str(dcfg.get("dataset_name", "unicamp-dl/mmarco")),
+                    "source_file": "data/google/collections/english_collection.tsv",
+                    "num_positive_passages_in_qrels": len(required_pos_ids),
+                }
+                bundle.metadata["corpus_meta"] = corpus_meta
 
             save_split_bundle(bundle, lang_dir / "splits.json")
             split_id_map: dict[str, list[str]] = {
@@ -175,6 +182,7 @@ def run_prepare_data(config: dict[str, Any]) -> None:
                 dataset_name=f"mmarco:{lang}",
                 split_ids=split_id_map,
                 extra={
+                    "split_mode": split_mode,
                     "queries_split": str(dcfg.get("queries_split", "dev.small")),
                     "avg_positives_per_query": avg_pos,
                     "num_unique_positive_passages": len(required_pos_ids),
@@ -182,24 +190,24 @@ def run_prepare_data(config: dict[str, Any]) -> None:
                 },
             )
             save_json(manifest, lang_dir / "manifest.json")
+            corpus_desc = f"{len(corpus_ids):,}" if corpus_ids else "full (~8.84M, streamed in Stage 02)"
             print(
-                f"[01_prepare_data] Prepared mMARCO '{lang}': "
+                f"[01_prepare_data] Prepared mMARCO '{lang}' ({split_mode}): "
                 f"train={len(bundle.train_ids)}, dev={len(bundle.dev_ids)}, test={len(bundle.test_ids)}, "
-                f"avg_pos/query={avg_pos:.3f}, corpus={len(corpus_ids):,} "
-                f"(positives={len(required_pos_ids):,})"
+                f"avg_pos/query={avg_pos:.3f}, corpus={corpus_desc} "
+                f"(unique positives={len(required_pos_ids):,})"
             )
 
             # Data sanity check: print 3 sample train tuples
-            if corpus_map:
-                print("\n[01_prepare_data] Sample train alignment sanity check (3 examples):")
-                for qid in bundle.train_ids[:3]:
-                    pos_doc_id = bundle.qrels[qid][0]
-                    snippet = corpus_map.get(pos_doc_id, "")[:180]
-                    print(f"  - query_id={qid}")
-                    print(f"      q_{lang}: {bundle.queries_src[qid]}")
-                    print(f"      q_en : {bundle.queries_en[qid]}")
-                    print(f"      doc[{pos_doc_id}]: {snippet}...")
-                print()
+            print("\n[01_prepare_data] Sample train alignment sanity check (3 examples):")
+            for qid in bundle.train_ids[:3]:
+                pos_doc_id = bundle.qrels[qid][0]
+                snippet = corpus_map.get(pos_doc_id, "(full corpus streamed in Stage 02)")[:180]
+                print(f"  - query_id={qid}")
+                print(f"      q_{lang}: {bundle.queries_src[qid]}")
+                print(f"      q_en : {bundle.queries_en[qid]}")
+                print(f"      doc[{pos_doc_id}]: {snippet}...")
+            print()
         else:
             raise ValueError(f"Unsupported mode '{mode}' in 01_prepare_data.py")
 

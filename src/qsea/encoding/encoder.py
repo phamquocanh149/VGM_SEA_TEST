@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import warnings
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -14,7 +15,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from qsea.utils.io import EmbeddingStore, save_json
+from qsea.utils.io import EmbeddingStore, ShardedEmbeddingStore, load_json, save_json
 from qsea.utils.math_ops import EPS, safe_l2_norm
 
 TextKind = Literal["query", "document"]
@@ -69,6 +70,7 @@ class BackboneEncoder:
         device: str | None = None,
         fp16_inference: bool = True,
         fp16_autocast: bool = True,
+        autocast_dtype: str = "fp16",
         cpu_bf16: bool = False,
         max_length_query: int = 128,
         max_length_doc: int = 512,
@@ -88,6 +90,9 @@ class BackboneEncoder:
         self.device = requested_device
         self.fp16_inference = fp16_inference and self.device.startswith("cuda")
         self.fp16_autocast = fp16_autocast and self.device.startswith("cuda")
+        self.autocast_dtype = (
+            torch.bfloat16 if str(autocast_dtype).lower() in ("bf16", "bfloat16") else torch.float16
+        )
         self.cpu_bf16 = cpu_bf16 and (self.device == "cpu")
         self.max_length_query = max_length_query
         self.max_length_doc = max_length_doc
@@ -149,7 +154,7 @@ class BackboneEncoder:
             )
             encoded = {k: v.to(self.device) for k, v in encoded.items()}
             if self.fp16_autocast:
-                with torch.amp.autocast("cuda", dtype=torch.float16):
+                with torch.amp.autocast("cuda", dtype=self.autocast_dtype):
                     outputs = self.model(**encoded)
             elif self.cpu_bf16:
                 with torch.amp.autocast("cpu", dtype=torch.bfloat16):
@@ -253,3 +258,89 @@ class BackboneEncoder:
             save_json(manifest, out_dir / "manifest.json")
 
         return EmbeddingStore.load(out_dir, prefix=prefix, mmap_mode="r")
+
+    @torch.inference_mode()
+    def encode_sharded_tsv_corpus(
+        self,
+        tsv_source: str | Path,
+        shards_dir: str | Path,
+        shard_size: int = 200_000,
+        batch_size: int = 128,
+        storage_dtype: str | np.dtype = np.float16,
+        resume: bool = True,
+        sync_dir: str | Path | None = None,
+        show_progress: bool = True,
+    ) -> ShardedEmbeddingStore:
+        """Stream a million-scale TSV corpus into resumable FP16 shards without RAM explosion.
+
+        - Holds at most `shard_size` raw passage strings in RAM at once.
+        - Skips any shard already marked `.done` locally (or restores it from `sync_dir` if present).
+        - Atomically writes each completed shard and optionally syncs it immediately to `sync_dir`
+          (e.g., Google Drive) for Colab disconnect resilience.
+        """
+        from qsea.data.mmarco import iter_tsv_shards
+
+        sdir = Path(shards_dir)
+        sdir.mkdir(parents=True, exist_ok=True)
+        sync_path = Path(sync_dir) if sync_dir is not None else None
+        if sync_path is not None:
+            sync_path.mkdir(parents=True, exist_ok=True)
+
+        shard_infos: list[dict[str, Any]] = []
+        for shard_idx, doc_ids, doc_texts in iter_tsv_shards(tsv_source, shard_size=shard_size):
+            stem = ShardedEmbeddingStore.shard_stem(shard_idx)
+            if (
+                resume
+                and not ShardedEmbeddingStore.is_shard_done(sdir, shard_idx)
+                and sync_path is not None
+                and ShardedEmbeddingStore.is_shard_done(sync_path, shard_idx)
+            ):
+                for suffix in (".npy", "_ids.txt", ".done"):
+                    shutil.copy2(sync_path / f"{stem}{suffix}", sdir / f"{stem}{suffix}")
+
+            if resume and ShardedEmbeddingStore.is_shard_done(sdir, shard_idx):
+                info = load_json(sdir / f"{stem}.done")
+                shard_infos.append(info)
+                print(
+                    f"[encode_sharded] Skipping completed {stem} ({info['num_rows']:,} passages)."
+                )
+                continue
+
+            embs = self.encode(
+                doc_texts,
+                text_kind="document",
+                batch_size=batch_size,
+                output_dtype=np.dtype(storage_dtype),
+                show_progress=show_progress,
+                sort_by_length=True,
+            )
+            info = ShardedEmbeddingStore.write_shard_atomic(
+                shards_dir=sdir,
+                shard_idx=shard_idx,
+                embeddings=embs,
+                ids=doc_ids,
+                dtype=storage_dtype,
+            )
+            shard_infos.append(info)
+
+            if sync_path is not None:
+                for suffix in (".npy", "_ids.txt", ".done"):
+                    shutil.copy2(sdir / f"{stem}{suffix}", sync_path / f"{stem}{suffix}")
+
+            print(
+                f"[encode_sharded] Completed {stem}: {info['num_rows']:,} passages "
+                f"(dim={info['dim']}, dtype={info['dtype']})."
+            )
+            del embs, doc_ids, doc_texts
+            if self.device.startswith("cuda"):
+                torch.cuda.empty_cache()
+
+        store = ShardedEmbeddingStore.finalize_manifest(
+            shards_dir=sdir,
+            shard_infos=shard_infos,
+            backbone=self.model_name,
+            shard_size=shard_size,
+        )
+        if sync_path is not None:
+            shutil.copy2(sdir / "corpus_shards.json", sync_path / "corpus_shards.json")
+        return store
