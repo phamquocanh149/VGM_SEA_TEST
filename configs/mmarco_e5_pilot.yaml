@@ -1,0 +1,96 @@
+experiment_name: qsea_mmarco_e5_pilot_vi
+output_dir: outputs/mmarco_e5_pilot
+mode: mmarco
+backbone: intfloat/multilingual-e5-large
+languages:
+  - vi
+seeds:
+  - 42
+  - 123
+  - 2026
+
+# Hardware note: Auto-sized for CPU-only execution (PyTorch 2.10.0+cpu, no CUDA GPU;
+# empirical throughput on this CPU: ~1.4-1.8 passages/s, ~14 queries/s for E5-large).
+# Keeps real mMARCO vi->en pilot encoding within ~15-20 min on CPU while preserving
+# 100% of positive passages across train/dev/test qrels + real MS MARCO distractors.
+# On a >=12GB CUDA GPU, increase n_train=3000-5000, n_dev=500, n_test=500, pilot_corpus_size=50000-100000.
+data:
+  dataset_name: unicamp-dl/mmarco
+  queries_split: dev.small
+  hf_cache_dir: E:\Q-SEA\hf_cache
+  n_train: 600
+  n_dev: 200
+  n_test: 200
+  pilot_corpus_size: 1600
+  corpus_seed: 42
+  hard_negatives_k: 16
+  mine_top_k: 100
+  mine_min_rank: 5
+  mine_dev_for_diagnostics: true
+
+encoding:
+  device: cpu
+  dtype: float16
+  fp16_inference: true
+  cpu_bf16: false
+  batch_size: 32
+  doc_batch_size: 32
+  query_batch_size: 64
+  max_length_query: 64
+  max_length_doc: 192
+  index_type: flat_ip
+
+stage_a:
+  rank: 32
+  rank_sweep:
+    - 8
+    - 16
+    - 32
+    - 64
+  use_mean_shift: true
+
+stage_b:
+  oracle_type: linear
+  oracle_types:
+    - linear
+    - cosine_greedy
+  max_k: null
+
+model:
+  hidden_dim: 256
+  variant: single_gate
+  gate_modes:
+    - single_gate
+    - two_gate
+  gate_threshold: 0.0
+  tune_gate_threshold: true
+  two_gate:
+    gate_g_threshold: 0.0
+    gate_r_threshold: 0.0
+    gate_g_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.5]
+    gate_r_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.5]
+
+loss:
+  temperature: 0.05
+  lambda_en: 0.2
+  lambda_coef: 0.5
+  lambda_sel: 0.5
+  lambda_reg: 0.05
+  eta_sparsity: 0.1
+  lambda_margin: 0.0
+
+training:
+  lr: 0.0003
+  weight_decay: 0.01
+  batch_size: 128
+  warmup_epochs: 2
+  joint_epochs: 20
+  early_stopping_patience: 5
+  primary_metric: mrr@10
+  device: cpu
+
+evaluation:
+  top_k: 100
+  n_bootstrap: 10000
+  harm_delta: 0.0
+  alpha: 0.05

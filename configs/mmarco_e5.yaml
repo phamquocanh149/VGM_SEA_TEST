@@ -1,0 +1,79 @@
+experiment_name: qsea_mmarco_e5_large
+output_dir: outputs/mmarco_e5_large
+mode: mmarco
+backbone: intfloat/multilingual-e5-large
+languages:
+  - vi
+  - ja
+  - ar
+seeds:
+  - 42
+  - 123
+  - 2026
+
+data:
+  dataset_name: unicamp-dl/mmarco
+  corpus_split: collection
+  train_ratio: 0.8
+  dev_ratio: 0.1
+  test_ratio: 0.1
+  max_queries: null
+  max_corpus: null
+  hard_negatives_k: 32
+  mine_top_k: 100
+  mine_min_rank: 5
+
+encoding:
+  dtype: float16
+  batch_size: 256
+  max_length_query: 128
+  max_length_doc: 512
+  index_type: flat_ip
+  cache_dir: cache/mmarco_e5_large
+
+stage_a:
+  rank: 32
+  use_mean_shift: true
+
+stage_b:
+  oracle_type: linear
+  max_k: null
+
+model:
+  hidden_dim: 256
+  variant: single_gate
+  gate_modes:
+    - single_gate
+    - two_gate
+  gate_threshold: 0.0
+  tune_gate_threshold: true
+  two_gate:
+    gate_g_threshold: 0.0
+    gate_r_threshold: 0.0
+    gate_g_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.5]
+    gate_r_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.5]
+
+loss:
+  temperature: 0.05
+  lambda_en: 0.2
+  lambda_coef: 0.5
+  lambda_sel: 0.5
+  lambda_reg: 0.05
+  eta_sparsity: 0.1
+  lambda_margin: 0.0
+
+training:
+  lr: 0.0003
+  weight_decay: 0.01
+  batch_size: 128
+  warmup_epochs: 2
+  joint_epochs: 20
+  early_stopping_patience: 5
+  primary_metric: mrr@10
+  device: cuda
+
+evaluation:
+  top_k: 100
+  n_bootstrap: 10000
+  harm_delta: 0.0
+  alpha: 0.05

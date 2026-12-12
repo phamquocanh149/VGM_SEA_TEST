@@ -1,0 +1,76 @@
+experiment_name: qsea_smoke_test
+output_dir: outputs/smoke_test
+mode: synthetic
+backbone: synthetic-encoder
+languages:
+  - syn_vi
+  - syn_ja
+seeds:
+  - 42
+  - 123
+  - 2026
+
+data:
+  dim: 64
+  n_train: 500
+  n_dev: 100
+  n_test: 100
+  n_corpus: 1000
+  true_rank: 12
+  helpful_fraction: 0.6
+  positives_per_query: 2
+  hard_negatives_k: 16
+  mine_top_k: 60
+  mine_min_rank: 5
+
+encoding:
+  dtype: float16
+  batch_size: 128
+  index_type: flat_ip
+
+stage_a:
+  rank: 16
+  use_mean_shift: true
+
+stage_b:
+  oracle_type: linear
+  max_k: null
+
+model:
+  hidden_dim: 64
+  variant: single_gate
+  gate_modes:
+    - single_gate
+    - two_gate
+  gate_threshold: 0.0
+  tune_gate_threshold: true
+  two_gate:
+    gate_g_threshold: 0.0
+    gate_r_threshold: 0.0
+    gate_g_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.5]
+    gate_r_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.5]
+
+loss:
+  temperature: 0.05
+  lambda_en: 0.2
+  lambda_coef: 0.5
+  lambda_sel: 0.5
+  lambda_reg: 0.05
+  eta_sparsity: 0.1
+  lambda_margin: 0.0
+
+training:
+  lr: 0.001
+  weight_decay: 0.01
+  batch_size: 64
+  warmup_epochs: 3
+  joint_epochs: 12
+  early_stopping_patience: 4
+  primary_metric: mrr@10
+  device: cpu
+
+evaluation:
+  top_k: 100
+  n_bootstrap: 10000
+  harm_delta: 0.0
+  alpha: 0.05

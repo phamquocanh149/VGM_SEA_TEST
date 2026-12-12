@@ -1,0 +1,37 @@
+experiment_name: qsea_xor_retrieve_ood
+output_dir: outputs/xor_retrieve_ood
+mode: xor_retrieve
+backbone: intfloat/multilingual-e5-large
+languages:
+  - ja
+  - ar
+seeds:
+  - 42
+  - 123
+  - 2026
+
+data:
+  xor_queries_path: data/xor_retrieve/xor_dev_retrieve_eng_span.jsonl
+  wiki_corpus_path: data/xor_retrieve/psgs_w100.tsv
+  token_budgets:
+    - 2000
+    - 5000
+
+encoding:
+  dtype: float16
+  batch_size: 256
+  max_length_query: 128
+  max_length_doc: 256
+  index_type: flat_ip
+  cache_dir: cache/xor_retrieve_e5_large
+
+checkpoint_root: outputs/mmarco_e5_large
+gate_modes:
+  - single_gate
+  - two_gate
+
+evaluation:
+  top_k: 100
+  n_bootstrap: 10000
+  harm_delta: 0.0
+  alpha: 0.05

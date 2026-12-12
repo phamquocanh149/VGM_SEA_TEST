@@ -1,0 +1,93 @@
+experiment_name: qsea_mmarco_e5_l4_gpu
+output_dir: outputs/mmarco_e5_gpu
+mode: mmarco
+backbone: intfloat/multilingual-e5-large
+languages:
+  - vi
+  - ja
+  - ar
+seeds:
+  - 42
+  - 123
+  - 2026
+
+# Sized for NVIDIA L4 (24 GB VRAM) using FP16 autocast and length-sorted batching.
+data:
+  dataset_name: unicamp-dl/mmarco
+  split_mode: "official_train_dev"
+  queries_split: dev.small
+  n_train: 10000
+  n_dev: 1000
+  n_test: 1000
+  corpus_size: 100000
+  corpus_seed: 42
+  hard_negatives_k: 16
+  mine_top_k: 100
+  mine_min_rank: 5
+  mine_dev_for_diagnostics: true
+
+encoding:
+  device: cuda
+  dtype: float16
+  fp16_inference: true
+  fp16_autocast: true
+  batch_size_passages: 128
+  batch_size_queries: 256
+  max_length_query: 128
+  max_length_doc: 256
+  index_type: flat_ip
+
+stage_a:
+  rank: 32
+  rank_sweep:
+    - 8
+    - 16
+    - 32
+    - 64
+  use_mean_shift: true
+
+stage_b:
+  oracle_type: linear
+  oracle_types:
+    - linear
+    - cosine_greedy
+  max_k: null
+
+model:
+  hidden_dim: 256
+  variant: single_gate
+  gate_modes:
+    - single_gate
+    - two_gate
+  gate_threshold: 0.0
+  tune_gate_threshold: true
+  two_gate:
+    gate_g_threshold: 0.0
+    gate_r_threshold: 0.0
+    gate_g_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.5]
+    gate_r_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.5]
+
+loss:
+  temperature: 0.05
+  lambda_en: 0.2
+  lambda_coef: 0.5
+  lambda_sel: 0.5
+  lambda_reg: 0.05
+  eta_sparsity: 0.1
+  lambda_margin: 0.0
+
+training:
+  lr: 0.0003
+  weight_decay: 0.01
+  batch_size: 128
+  warmup_epochs: 2
+  joint_epochs: 20
+  early_stopping_patience: 5
+  primary_metric: mrr@10
+  device: cuda
+
+evaluation:
+  top_k: 100
+  n_bootstrap: 10000
+  harm_delta: 0.0
+  alpha: 0.05

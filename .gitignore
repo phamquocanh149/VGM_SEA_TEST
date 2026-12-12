@@ -1,0 +1,15 @@
+.venv/
+outputs/
+hf_cache/
+cache/
+*.npy
+*.memmap
+*.faiss
+*.index
+*.pt
+*.ckpt
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.pytest_tmp/
