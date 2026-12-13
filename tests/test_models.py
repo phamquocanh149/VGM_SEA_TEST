@@ -264,3 +264,147 @@ def test_backbone_prefix_rules() -> None:
     d_bge = format_backbone_texts("BAAI/bge-m3", ["world"], "document")
     assert q_bge == ["hello"]
     assert d_bge == ["world"]
+
+
+def test_gate_r_confidence_features_and_asymmetric_gate_bias_init() -> None:
+    # Default flags strictly preserve legacy param counts
+    sg_default = QSEAModule(dim=1024, hidden_dim=256, rank=32, variant="single_gate")
+    tg_default = QSEAModule(dim=1024, hidden_dim=256, rank=32, variant="two_gate")
+    assert sg_default.count_trainable_parameters() == 279_105
+    assert tg_default.count_trainable_parameters() == 279_362
+
+    # gate_r_confidence_features=True adds exactly +2 params to two_gate (279,364 without skip)
+    tg_conf = QSEAModule(
+        dim=1024,
+        hidden_dim=256,
+        rank=32,
+        variant="two_gate",
+        gate_r_confidence_features=True,
+        init_gate_g_bias=1.0,
+        init_gate_r_bias=-1.5,
+    )
+    assert tg_conf.count_trainable_parameters() == 279_364
+    assert tg_conf.gate_global_head is not None and tg_conf.gate_residual_head is not None
+    assert float(tg_conf.gate_global_head.bias.item()) == pytest.approx(1.0, abs=1e-6)
+    assert float(tg_conf.gate_residual_head.bias.item()) == pytest.approx(-1.5, abs=1e-6)
+
+    # Forward pass with confidence features produces valid unit-norm embeddings & residual_vec
+    e = safe_l2_norm(torch.randn(8, 1024))
+    out = tg_conf.forward(e)
+    assert out.residual_vec is not None and out.residual_vec.shape == (8, 1024)
+    norms = torch.linalg.vector_norm(out.e_aligned, ord=2, dim=-1)
+    torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=1e-5)
+
+
+def test_linear_skip_ridge_init_and_checkpoint_roundtrip(tmp_path) -> None:
+    rng = np.random.default_rng(77)
+    dim, h, r, n = 32, 16, 6, 80
+    e_tr = safe_l2_norm(rng.standard_normal((n, dim))).astype(np.float32)
+    true_w = rng.standard_normal((dim, r)).astype(np.float32) * 0.3
+    a_star = (e_tr @ true_w + 0.01 * rng.standard_normal((n, r))).astype(np.float32)
+    v_l = (rng.standard_normal(dim) * 0.1).astype(np.float32)
+    u_r, _ = np.linalg.qr(rng.standard_normal((dim, r)))
+    u_r = u_r.astype(np.float32)
+
+    qsea = QSEAModule(
+        dim=dim,
+        hidden_dim=h,
+        rank=r,
+        v_l=v_l,
+        u_r=u_r,
+        variant="two_gate",
+        gate_r_confidence_features=True,
+        use_linear_skip=True,
+        init_gate_g_bias=1.0,
+        init_gate_r_bias=-1.5,
+    )
+    lrm = LowRankMapper(
+        dim=dim,
+        hidden_dim=h,
+        rank=r,
+        v_l=v_l,
+        u_r=u_r,
+        variant="two_gate",
+        use_linear_skip=True,
+        init_gate_g_bias=1.0,
+        init_gate_r_bias=-1.5,
+    )
+    qsea.init_linear_skip_from_ridge(e_tr, a_star, alpha=0.1)
+    lrm.init_linear_skip_from_ridge(e_tr, a_star, alpha=0.1)
+
+    # Identical closed-form Ridge weights on both QSEAModule and LowRankMapper
+    assert qsea.linear_skip is not None and lrm.linear_skip is not None
+    torch.testing.assert_close(qsea.linear_skip.weight, lrm.linear_skip.weight, atol=1e-6, rtol=1e-6)
+
+    # Exact closed-form check against (E^T E + alpha I)^{-1} E^T A^*
+    e64 = safe_l2_norm(e_tr.astype(np.float64))
+    w_expected = np.linalg.solve(e64.T @ e64 + 0.1 * np.eye(dim), e64.T @ a_star.astype(np.float64))
+    np.testing.assert_allclose(qsea.linear_skip.weight.detach().numpy(), w_expected.T, atol=1e-5)
+
+    # Verify Ridge skip predicts a_star closely (high R^2 on train)
+    e_t = torch.from_numpy(e_tr)
+    pred_skip = qsea.linear_skip(e_t).detach().numpy()
+    r2 = 1.0 - np.sum((a_star - pred_skip) ** 2) / np.sum(a_star**2)
+    assert r2 > 0.9
+
+    # Checkpoint save & reload reproduces exact outputs for both QSEAModule and LowRankMapper
+    qsea.eval()
+    lrm.eval()
+    e_eval = safe_l2_norm(torch.randn(10, dim))
+    y_qsea_orig = qsea.transform(e_eval)
+    y_lrm_orig = lrm.transform(e_eval)
+
+    q_path = tmp_path / "qsea_v2.pt"
+    l_path = tmp_path / "lrm_v2.pt"
+    torch.save(
+        {
+            "state_dict": qsea.state_dict(),
+            "dim": dim,
+            "hidden_dim": h,
+            "rank": r,
+            "variant": "two_gate",
+            "gate_r_confidence_features": True,
+            "use_linear_skip": True,
+        },
+        q_path,
+    )
+    torch.save(
+        {
+            "state_dict": lrm.state_dict(),
+            "dim": dim,
+            "hidden_dim": h,
+            "rank": r,
+            "variant": "two_gate",
+            "use_linear_skip": True,
+        },
+        l_path,
+    )
+
+    q_ckpt = torch.load(q_path, map_location="cpu", weights_only=True)
+    q_reloaded = QSEAModule(
+        dim=q_ckpt["dim"],
+        hidden_dim=q_ckpt["hidden_dim"],
+        rank=q_ckpt["rank"],
+        v_l=v_l,
+        u_r=u_r,
+        variant=q_ckpt["variant"],
+        gate_r_confidence_features=q_ckpt["gate_r_confidence_features"],
+        use_linear_skip=q_ckpt["use_linear_skip"],
+    )
+    q_reloaded.load_state_dict(q_ckpt["state_dict"])
+    q_reloaded.eval()
+    torch.testing.assert_close(q_reloaded.transform(e_eval), y_qsea_orig, atol=1e-6, rtol=1e-6)
+
+    l_ckpt = torch.load(l_path, map_location="cpu", weights_only=True)
+    l_reloaded = LowRankMapper(
+        dim=l_ckpt["dim"],
+        hidden_dim=l_ckpt["hidden_dim"],
+        rank=l_ckpt["rank"],
+        v_l=v_l,
+        u_r=u_r,
+        variant=l_ckpt["variant"],
+        use_linear_skip=l_ckpt["use_linear_skip"],
+    )
+    l_reloaded.load_state_dict(l_ckpt["state_dict"])
+    l_reloaded.eval()
+    torch.testing.assert_close(l_reloaded.transform(e_eval), y_lrm_orig, atol=1e-6, rtol=1e-6)

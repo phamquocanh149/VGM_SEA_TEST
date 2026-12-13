@@ -9,6 +9,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
+from tqdm.auto import tqdm
 
 from qsea.data.schemas import OracleTargets
 from qsea.encoding.index import FaissIndex
@@ -23,6 +24,7 @@ from qsea.losses.objectives import (
     coordinate_importance_loss,
     multi_positive_infonce_loss,
     regularization_loss,
+    residual_focused_regularization_loss,
     soft_english_reference_loss,
 )
 from qsea.models.base import BaseQueryAligner
@@ -42,6 +44,9 @@ class TrainConfig:
     """Hyperparameters for Q-SEA and baseline training."""
 
     lr: float = 3e-4
+    min_lr: float = 1e-5
+    lr_scheduler: str = "none"  # "none" | "cosine"
+    grad_clip_norm: float = 1.0
     weight_decay: float = 1e-2
     batch_size: int = 128
     warmup_epochs: int = 2
@@ -50,16 +55,24 @@ class TrainConfig:
     primary_metric: str = "mrr@10"
     device: str = "cpu"
     temperature: float = 0.05
+    use_in_batch_negatives: bool = False
     lambda_en: float = 0.2
     lambda_coef: float = 0.5
     lambda_sel: float = 0.5
+    sel_loss_mode: str = "bce"  # "bce" | "gain_weighted_bce" | "soft_bce"
+    soft_sel_temp: float = 0.01
+    reg_mode: str = "origin"  # "origin" | "residual_focused"
     lambda_reg: float = 0.05
+    lambda_res: float = 0.5
+    lambda_shift: float = 0.15
     eta_sparsity: float = 0.1
     lambda_margin: float = 0.0
     tune_gate_threshold: bool = True
     gate_threshold_grid: tuple[float, ...] = (0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5)
     gate_g_threshold_grid: tuple[float, ...] = (0.0, 0.1, 0.2, 0.3, 0.5)
     gate_r_threshold_grid: tuple[float, ...] = (0.0, 0.1, 0.2, 0.3, 0.5)
+    show_progress: bool = True
+    run_label: str = ""
     seed: int = 42
 
 
@@ -95,6 +108,7 @@ class QSEATrainingDataset(Dataset):
         self.corpus_embeddings = corpus_embeddings
         self.a_star = oracle_targets.a_star.astype(np.float32)
         self.m_star = oracle_targets.masks.astype(np.float32)
+        self.gains = oracle_targets.gains.astype(np.float32)
         self.b_vec = oracle_targets.b_vectors.astype(np.float32)
 
         self.pos_indices: list[list[int]] = []
@@ -109,8 +123,9 @@ class QSEATrainingDataset(Dataset):
         return len(self.query_ids)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
+        pos_doc_ids = self.pos_indices[idx]
         pos_embs = safe_l2_norm(
-            np.asarray(self.corpus_embeddings[self.pos_indices[idx]], dtype=np.float32), eps=EPS
+            np.asarray(self.corpus_embeddings[pos_doc_ids], dtype=np.float32), eps=EPS
         )
         neg_embs = safe_l2_norm(
             np.asarray(self.corpus_embeddings[self.neg_indices[idx]], dtype=np.float32), eps=EPS
@@ -119,9 +134,11 @@ class QSEATrainingDataset(Dataset):
             "e_src": self.e_src[idx],
             "z_en": self.z_en[idx],
             "pos_embs": pos_embs,
+            "pos_doc_indices": np.asarray(pos_doc_ids, dtype=np.int64),
             "neg_embs": neg_embs,
             "a_star": self.a_star[idx],
             "m_star": self.m_star[idx],
+            "gains": self.gains[idx],
             "b_vec": self.b_vec[idx],
         }
 
@@ -135,6 +152,7 @@ def collate_qsea_batch(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
 
     pos_embs = np.zeros((bsz, max_p, dim), dtype=np.float32)
     pos_mask = np.zeros((bsz, max_p), dtype=np.float32)
+    pos_doc_indices = np.full((bsz, max_p), -1, dtype=np.int64)
     neg_embs = np.zeros((bsz, max_h, dim), dtype=np.float32)
     neg_mask = np.zeros((bsz, max_h), dtype=np.float32)
 
@@ -143,6 +161,7 @@ def collate_qsea_batch(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         h_len = item["neg_embs"].shape[0]
         pos_embs[i, :p_len] = item["pos_embs"]
         pos_mask[i, :p_len] = 1.0
+        pos_doc_indices[i, :p_len] = item["pos_doc_indices"]
         neg_embs[i, :h_len] = item["neg_embs"]
         neg_mask[i, :h_len] = 1.0
 
@@ -151,12 +170,36 @@ def collate_qsea_batch(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         "z_en": torch.from_numpy(np.stack([item["z_en"] for item in batch], axis=0)),
         "pos_embs": torch.from_numpy(pos_embs),
         "pos_mask": torch.from_numpy(pos_mask),
+        "pos_doc_indices": torch.from_numpy(pos_doc_indices),
         "neg_embs": torch.from_numpy(neg_embs),
         "neg_mask": torch.from_numpy(neg_mask),
         "a_star": torch.from_numpy(np.stack([item["a_star"] for item in batch], axis=0)),
         "m_star": torch.from_numpy(np.stack([item["m_star"] for item in batch], axis=0)),
+        "gains": torch.from_numpy(np.stack([item["gains"] for item in batch], axis=0)),
         "b_vec": torch.from_numpy(np.stack([item["b_vec"] for item in batch], axis=0)),
     }
+
+
+def _build_scheduler(
+    optimizer: torch.optim.Optimizer, cfg: TrainConfig
+) -> torch.optim.lr_scheduler.LRScheduler | None:
+    if cfg.lr_scheduler == "cosine":
+        return torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=max(1, int(cfg.joint_epochs)),
+            eta_min=float(cfg.min_lr),
+        )
+    if cfg.lr_scheduler == "none":
+        return None
+    raise ValueError(f"Unsupported lr_scheduler '{cfg.lr_scheduler}'. Expected 'none' or 'cosine'.")
+
+
+def _clip_grads(model: torch.nn.Module, grad_clip_norm: float) -> None:
+    if grad_clip_norm and grad_clip_norm > 0.0:
+        torch.nn.utils.clip_grad_norm_(
+            [p for p in model.parameters() if p.requires_grad],
+            max_norm=float(grad_clip_norm),
+        )
 
 
 def _evaluate_dev_primary(
@@ -288,11 +331,12 @@ def train_qsea(
     cfg: TrainConfig,
     dev_m_star: np.ndarray | None = None,
 ) -> TrainResult:
-    """Two-phase Q-SEA training: Phase 1 warm-up (coef + sel) -> Phase 2 joint with early stopping."""
+    """Two-phase Q-SEA training: Phase 1 warm-up (frozen gates, coef + sel) -> Phase 2 joint."""
     set_seed(cfg.seed)
     device = torch.device(cfg.device)
     model = model.to(device)
     model.set_gate_thresholds(0.0, 0.0)
+    label = cfg.run_label or model.variant
 
     loader = DataLoader(
         train_dataset,
@@ -310,39 +354,70 @@ def train_qsea(
         lambda_reg=cfg.lambda_reg,
         eta_sparsity=cfg.eta_sparsity,
         lambda_margin=cfg.lambda_margin,
+        use_in_batch_negatives=cfg.use_in_batch_negatives,
+        reg_mode=cfg.reg_mode,
+        lambda_res=cfg.lambda_res,
+        lambda_shift=cfg.lambda_shift,
+        sel_loss_mode=cfg.sel_loss_mode,
+        soft_sel_temp=cfg.soft_sel_temp,
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
 
     history: list[dict[str, float]] = []
 
-    # Phase 1: Warm-up on L_coef + L_sel
+    # Phase 1: Warm-up on L_coef + L_sel with gate heads frozen so gate bias init is preserved
+    model.set_gate_heads_trainable(False)
     for epoch in range(1, cfg.warmup_epochs + 1):
         model.train()
         running_loss = 0.0
+        running_coef = 0.0
+        running_sel = 0.0
         steps = 0
-        for batch in loader:
+        pbar = tqdm(
+            loader,
+            desc=f"[{label} | s={cfg.seed} | P1 {epoch:02d}/{cfg.warmup_epochs:02d}]",
+            leave=False,
+            dynamic_ncols=True,
+            disable=not cfg.show_progress,
+        )
+        for batch in pbar:
             e_src = batch["e_src"].to(device)
             a_star = batch["a_star"].to(device)
             m_star = batch["m_star"].to(device)
+            gains = batch["gains"].to(device)
 
             optimizer.zero_grad()
             out = model.forward(e_src)
-            breakdown = loss_fn.compute_warmup(out, a_star=a_star, m_star=m_star)
+            breakdown = loss_fn.compute_warmup(out, a_star=a_star, m_star=m_star, gains=gains)
             breakdown.total.backward()
+            _clip_grads(model, cfg.grad_clip_norm)
             optimizer.step()
 
             running_loss += float(breakdown.total.item())
+            running_coef += float(breakdown.coef.item())
+            running_sel += float(breakdown.sel.item())
             steps += 1
+            if cfg.show_progress:
+                pbar.set_postfix(
+                    loss=f"{running_loss / steps:.4f}",
+                    coef=f"{running_coef / steps:.4f}",
+                    sel=f"{running_sel / steps:.4f}",
+                )
 
         history.append(
             {
                 "phase": 1.0,
                 "epoch": float(epoch),
                 "train_loss": running_loss / max(steps, 1),
+                "train_coef": running_coef / max(steps, 1),
+                "train_sel": running_sel / max(steps, 1),
             }
         )
 
-    # Phase 2: Joint optimization with early stopping on primary dev metric
+    # Phase 2: Unfreeze gate heads & optimize joint objective with early stopping
+    model.set_gate_heads_trainable(True)
+    scheduler = _build_scheduler(optimizer, cfg)
+
     best_state = copy.deepcopy(model.state_dict())
     best_metric = -1.0
     best_epoch = 0
@@ -351,16 +426,29 @@ def train_qsea(
     for epoch in range(1, cfg.joint_epochs + 1):
         model.train()
         running_loss = 0.0
+        running_rank = 0.0
+        running_coef = 0.0
+        running_sel = 0.0
+        running_reg = 0.0
         steps = 0
-        for batch in loader:
+        pbar = tqdm(
+            loader,
+            desc=f"[{label} | s={cfg.seed} | P2 {epoch:02d}/{cfg.joint_epochs:02d}]",
+            leave=False,
+            dynamic_ncols=True,
+            disable=not cfg.show_progress,
+        )
+        for batch in pbar:
             e_src = batch["e_src"].to(device)
             z_en = batch["z_en"].to(device)
             pos_embs = batch["pos_embs"].to(device)
             pos_mask = batch["pos_mask"].to(device)
+            pos_doc_indices = batch["pos_doc_indices"].to(device)
             neg_embs = batch["neg_embs"].to(device)
             neg_mask = batch["neg_mask"].to(device)
             a_star = batch["a_star"].to(device)
             m_star = batch["m_star"].to(device)
+            gains = batch["gains"].to(device)
             b_vec = batch["b_vec"].to(device)
 
             optimizer.zero_grad()
@@ -376,12 +464,32 @@ def train_qsea(
                 b_vec=b_vec,
                 pos_mask=pos_mask,
                 neg_mask=neg_mask,
+                pos_doc_indices=pos_doc_indices,
+                gains=gains,
+                v_l=model.v_l,
             )
             breakdown.total.backward()
+            _clip_grads(model, cfg.grad_clip_norm)
             optimizer.step()
 
             running_loss += float(breakdown.total.item())
+            running_rank += float(breakdown.rank.item())
+            running_coef += float(breakdown.coef.item())
+            running_sel += float(breakdown.sel.item())
+            running_reg += float(breakdown.reg.item())
             steps += 1
+            if cfg.show_progress:
+                pbar.set_postfix(
+                    loss=f"{running_loss / steps:.4f}",
+                    rank=f"{running_rank / steps:.4f}",
+                    coef=f"{running_coef / steps:.4f}",
+                    sel=f"{running_sel / steps:.4f}",
+                    reg=f"{running_reg / steps:.4f}",
+                )
+
+        curr_lr = float(optimizer.param_groups[0]["lr"])
+        if scheduler is not None:
+            scheduler.step()
 
         dev_score, _ = _evaluate_dev_primary(
             model, dev_query_ids, e_dev, index, qrels, cfg.primary_metric, cfg.device
@@ -392,10 +500,30 @@ def train_qsea(
             m_star=dev_m_star,
             device=cfg.device,
         )
+
+        if dev_score > best_metric:
+            best_metric = dev_score
+            best_epoch = epoch
+            best_state = copy.deepcopy(model.state_dict())
+            patience_counter = 0
+        else:
+            patience_counter += 1
+
+        avg_loss = running_loss / max(steps, 1)
+        avg_rank = running_rank / max(steps, 1)
+        avg_coef = running_coef / max(steps, 1)
+        avg_sel = running_sel / max(steps, 1)
+        avg_reg = running_reg / max(steps, 1)
+
         epoch_record: dict[str, float] = {
             "phase": 2.0,
             "epoch": float(epoch),
-            "train_loss": running_loss / max(steps, 1),
+            "lr": curr_lr,
+            "train_loss": avg_loss,
+            "train_rank": avg_rank,
+            "train_coef": avg_coef,
+            "train_sel": avg_sel,
+            "train_reg": avg_reg,
             f"dev_{cfg.primary_metric}": dev_score,
             "dev_gamma_g_mean": float(epoch_diag["gamma_g_mean"] or 0.0),
             "dev_gamma_r_mean": float(epoch_diag["gamma_r_mean"] or 0.0),
@@ -409,15 +537,26 @@ def train_qsea(
             epoch_record["dev_mask_f1"] = float(epoch_diag["mask_f1"])
         history.append(epoch_record)
 
-        if dev_score > best_metric:
-            best_metric = dev_score
-            best_epoch = epoch
-            best_state = copy.deepcopy(model.state_dict())
-            patience_counter = 0
-        else:
-            patience_counter += 1
-            if patience_counter >= cfg.early_stopping_patience:
-                break
+        if cfg.show_progress:
+            auroc_str = (
+                f"{float(epoch_diag['mask_auroc']):.4f}"
+                if epoch_diag["mask_auroc"] is not None
+                else "n/a"
+            )
+            dirs_val = float(epoch_diag["mean_active_dirs"] or 0.0)
+            tqdm.write(
+                f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
+                f"loss={avg_loss:.4f} rank={avg_rank:.4f} coef={avg_coef:.4f} "
+                f"sel={avg_sel:.4f} reg={avg_reg:.4f} | "
+                f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | "
+                f"gg={float(epoch_diag['gamma_g_mean'] or 0.0):.3f} "
+                f"gr={float(epoch_diag['gamma_r_mean'] or 0.0):.3f} "
+                f"rho={float(epoch_diag['mean_residual_share'] or 0.0):.3f} "
+                f"auroc={auroc_str} dirs={dirs_val:.1f} | lr={curr_lr:.2e}"
+            )
+
+        if patience_counter >= cfg.early_stopping_patience:
+            break
 
     model.load_state_dict(best_state)
     tuned_theta = 0.0
@@ -489,6 +628,8 @@ def train_direct_residual_mlp(
     set_seed(cfg.seed)
     device = torch.device(cfg.device)
     model = model.to(device)
+    label = cfg.run_label or "DirectResidualMLP"
+
     loader = DataLoader(
         train_dataset,
         batch_size=cfg.batch_size,
@@ -497,6 +638,7 @@ def train_direct_residual_mlp(
         generator=torch.Generator().manual_seed(cfg.seed),
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    scheduler = _build_scheduler(optimizer, cfg)
 
     best_state = copy.deepcopy(model.state_dict())
     best_metric = -1.0
@@ -507,34 +649,62 @@ def train_direct_residual_mlp(
     for epoch in range(1, cfg.joint_epochs + 1):
         model.train()
         running_loss = 0.0
+        running_rank = 0.0
+        running_reg = 0.0
         steps = 0
-        for batch in loader:
+        pbar = tqdm(
+            loader,
+            desc=f"[{label} | s={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}]",
+            leave=False,
+            dynamic_ncols=True,
+            disable=not cfg.show_progress,
+        )
+        for batch in pbar:
             e_src = batch["e_src"].to(device)
             z_en = batch["z_en"].to(device)
             pos_embs = batch["pos_embs"].to(device)
             pos_mask = batch["pos_mask"].to(device)
+            pos_doc_indices = batch["pos_doc_indices"].to(device)
             neg_embs = batch["neg_embs"].to(device)
             neg_mask = batch["neg_mask"].to(device)
 
             optimizer.zero_grad()
             e_aligned = model.forward(e_src)
             l_rank = multi_positive_infonce_loss(
-                e_aligned, pos_embs, neg_embs, pos_mask=pos_mask, neg_mask=neg_mask, temperature=cfg.temperature
+                e_aligned,
+                pos_embs,
+                neg_embs,
+                pos_mask=pos_mask,
+                neg_mask=neg_mask,
+                temperature=cfg.temperature,
+                use_in_batch_negatives=cfg.use_in_batch_negatives,
+                pos_doc_indices=pos_doc_indices,
             )
             l_en = soft_english_reference_loss(e_aligned, z_en)
             l_reg = regularization_loss(e_aligned, e_orig=e_src, m=None)
             loss = l_rank + cfg.lambda_en * l_en + cfg.lambda_reg * l_reg
             loss.backward()
+            _clip_grads(model, cfg.grad_clip_norm)
             optimizer.step()
 
             running_loss += float(loss.item())
+            running_rank += float(l_rank.item())
+            running_reg += float(l_reg.item())
             steps += 1
+            if cfg.show_progress:
+                pbar.set_postfix(
+                    loss=f"{running_loss / steps:.4f}",
+                    rank=f"{running_rank / steps:.4f}",
+                    reg=f"{running_reg / steps:.4f}",
+                )
+
+        curr_lr = float(optimizer.param_groups[0]["lr"])
+        if scheduler is not None:
+            scheduler.step()
 
         dev_score, _ = _evaluate_dev_primary(
             model, dev_query_ids, e_dev, index, qrels, cfg.primary_metric, cfg.device
         )
-        history.append({"epoch": float(epoch), "train_loss": running_loss / max(steps, 1), f"dev_{cfg.primary_metric}": dev_score})
-
         if dev_score > best_metric:
             best_metric = dev_score
             best_epoch = epoch
@@ -542,8 +712,26 @@ def train_direct_residual_mlp(
             patience_counter = 0
         else:
             patience_counter += 1
-            if patience_counter >= cfg.early_stopping_patience:
-                break
+
+        avg_loss = running_loss / max(steps, 1)
+        avg_rank = running_rank / max(steps, 1)
+        avg_reg = running_reg / max(steps, 1)
+        history.append(
+            {
+                "epoch": float(epoch),
+                "lr": curr_lr,
+                "train_loss": avg_loss,
+                f"dev_{cfg.primary_metric}": dev_score,
+            }
+        )
+        if cfg.show_progress:
+            tqdm.write(
+                f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
+                f"loss={avg_loss:.4f} rank={avg_rank:.4f} reg={avg_reg:.4f} | "
+                f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | lr={curr_lr:.2e}"
+            )
+        if patience_counter >= cfg.early_stopping_patience:
+            break
 
     model.load_state_dict(best_state)
     return TrainResult(model=model, best_dev_metric=best_metric, best_epoch=best_epoch, seed=cfg.seed, history=history)
@@ -558,10 +746,12 @@ def train_low_rank_mapper(
     qrels: Mapping[str, Sequence[str]],
     cfg: TrainConfig,
 ) -> TrainResult:
-    """Train LowRankMapper (no selector mask) with coef warm-up + joint objective."""
+    """Train LowRankMapper (no selector mask) symmetrically with Q-SEA's warm-up & joint protocol."""
     set_seed(cfg.seed)
     device = torch.device(cfg.device)
     model = model.to(device)
+    label = cfg.run_label or "LowRankMapper"
+
     loader = DataLoader(
         train_dataset,
         batch_size=cfg.batch_size,
@@ -572,22 +762,36 @@ def train_low_rank_mapper(
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
 
     history: list[dict[str, float]] = []
-    # Phase 1: coefficient warm-up
+    # Phase 1: coefficient warm-up with gate heads frozen (symmetric with Q-SEA)
+    model.set_gate_heads_trainable(False)
     for epoch in range(1, cfg.warmup_epochs + 1):
         model.train()
         running_loss = 0.0
         steps = 0
-        for batch in loader:
+        pbar = tqdm(
+            loader,
+            desc=f"[{label} | s={cfg.seed} | P1 {epoch:02d}/{cfg.warmup_epochs:02d}]",
+            leave=False,
+            dynamic_ncols=True,
+            disable=not cfg.show_progress,
+        )
+        for batch in pbar:
             e_src = batch["e_src"].to(device)
             a_star = batch["a_star"].to(device)
             optimizer.zero_grad()
             out = model.forward(e_src)
             loss = coefficient_mse_loss(out.a, a_star)
             loss.backward()
+            _clip_grads(model, cfg.grad_clip_norm)
             optimizer.step()
             running_loss += float(loss.item())
             steps += 1
+            if cfg.show_progress:
+                pbar.set_postfix(coef=f"{running_loss / steps:.4f}")
         history.append({"phase": 1.0, "epoch": float(epoch), "train_loss": running_loss / max(steps, 1)})
+
+    model.set_gate_heads_trainable(True)
+    scheduler = _build_scheduler(optimizer, cfg)
 
     best_state = copy.deepcopy(model.state_dict())
     best_metric = -1.0
@@ -597,12 +801,23 @@ def train_low_rank_mapper(
     for epoch in range(1, cfg.joint_epochs + 1):
         model.train()
         running_loss = 0.0
+        running_rank = 0.0
+        running_coef = 0.0
+        running_reg = 0.0
         steps = 0
-        for batch in loader:
+        pbar = tqdm(
+            loader,
+            desc=f"[{label} | s={cfg.seed} | P2 {epoch:02d}/{cfg.joint_epochs:02d}]",
+            leave=False,
+            dynamic_ncols=True,
+            disable=not cfg.show_progress,
+        )
+        for batch in pbar:
             e_src = batch["e_src"].to(device)
             z_en = batch["z_en"].to(device)
             pos_embs = batch["pos_embs"].to(device)
             pos_mask = batch["pos_mask"].to(device)
+            pos_doc_indices = batch["pos_doc_indices"].to(device)
             neg_embs = batch["neg_embs"].to(device)
             neg_mask = batch["neg_mask"].to(device)
             a_star = batch["a_star"].to(device)
@@ -610,23 +825,57 @@ def train_low_rank_mapper(
             optimizer.zero_grad()
             out = model.forward(e_src)
             l_rank = multi_positive_infonce_loss(
-                out.e_aligned, pos_embs, neg_embs, pos_mask=pos_mask, neg_mask=neg_mask, temperature=cfg.temperature
+                out.e_aligned,
+                pos_embs,
+                neg_embs,
+                pos_mask=pos_mask,
+                neg_mask=neg_mask,
+                temperature=cfg.temperature,
+                use_in_batch_negatives=cfg.use_in_batch_negatives,
+                pos_doc_indices=pos_doc_indices,
             )
             l_en = soft_english_reference_loss(out.e_aligned, z_en)
             l_coef = coefficient_mse_loss(out.a, a_star)
-            l_reg = regularization_loss(out.e_aligned, e_orig=e_src, m=None)
-            loss = l_rank + cfg.lambda_en * l_en + cfg.lambda_coef * l_coef + cfg.lambda_reg * l_reg
+            if cfg.reg_mode == "residual_focused" and out.residual_vec is not None:
+                l_reg = residual_focused_regularization_loss(
+                    e_aligned=out.e_aligned,
+                    e_orig=e_src,
+                    v_l=model.v_l,
+                    residual_vec=out.residual_vec,
+                    m=None,
+                    lambda_res=cfg.lambda_res,
+                    lambda_shift=cfg.lambda_shift,
+                    eta_sparsity=0.0,
+                )
+                reg_term = l_reg
+            else:
+                l_reg = regularization_loss(out.e_aligned, e_orig=e_src, m=None)
+                reg_term = cfg.lambda_reg * l_reg
+            loss = l_rank + cfg.lambda_en * l_en + cfg.lambda_coef * l_coef + reg_term
             loss.backward()
+            _clip_grads(model, cfg.grad_clip_norm)
             optimizer.step()
 
             running_loss += float(loss.item())
+            running_rank += float(l_rank.item())
+            running_coef += float(l_coef.item())
+            running_reg += float(l_reg.item())
             steps += 1
+            if cfg.show_progress:
+                pbar.set_postfix(
+                    loss=f"{running_loss / steps:.4f}",
+                    rank=f"{running_rank / steps:.4f}",
+                    coef=f"{running_coef / steps:.4f}",
+                    reg=f"{running_reg / steps:.4f}",
+                )
+
+        curr_lr = float(optimizer.param_groups[0]["lr"])
+        if scheduler is not None:
+            scheduler.step()
 
         dev_score, _ = _evaluate_dev_primary(
             model, dev_query_ids, e_dev, index, qrels, cfg.primary_metric, cfg.device
         )
-        history.append({"phase": 2.0, "epoch": float(epoch), "train_loss": running_loss / max(steps, 1), f"dev_{cfg.primary_metric}": dev_score})
-
         if dev_score > best_metric:
             best_metric = dev_score
             best_epoch = epoch
@@ -634,8 +883,28 @@ def train_low_rank_mapper(
             patience_counter = 0
         else:
             patience_counter += 1
-            if patience_counter >= cfg.early_stopping_patience:
-                break
+
+        avg_loss = running_loss / max(steps, 1)
+        avg_rank = running_rank / max(steps, 1)
+        avg_coef = running_coef / max(steps, 1)
+        avg_reg = running_reg / max(steps, 1)
+        history.append(
+            {
+                "phase": 2.0,
+                "epoch": float(epoch),
+                "lr": curr_lr,
+                "train_loss": avg_loss,
+                f"dev_{cfg.primary_metric}": dev_score,
+            }
+        )
+        if cfg.show_progress:
+            tqdm.write(
+                f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
+                f"loss={avg_loss:.4f} rank={avg_rank:.4f} coef={avg_coef:.4f} reg={avg_reg:.4f} | "
+                f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | lr={curr_lr:.2e}"
+            )
+        if patience_counter >= cfg.early_stopping_patience:
+            break
 
     model.load_state_dict(best_state)
     return TrainResult(model=model, best_dev_metric=best_metric, best_epoch=best_epoch, seed=cfg.seed, history=history)
@@ -654,6 +923,8 @@ def train_learning_to_select(
     set_seed(cfg.seed)
     device = torch.device(cfg.device)
     model = model.to(device)
+    label = cfg.run_label or "LearningToSelect"
+
     loader = DataLoader(
         train_dataset,
         batch_size=cfg.batch_size,
@@ -662,6 +933,7 @@ def train_learning_to_select(
         generator=torch.Generator().manual_seed(cfg.seed),
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    scheduler = _build_scheduler(optimizer, cfg)
 
     best_state = copy.deepcopy(model.state_dict())
     best_metric = -1.0
@@ -672,11 +944,21 @@ def train_learning_to_select(
     for epoch in range(1, cfg.joint_epochs + 1):
         model.train()
         running_loss = 0.0
+        running_rank = 0.0
+        running_reg = 0.0
         steps = 0
-        for batch in loader:
+        pbar = tqdm(
+            loader,
+            desc=f"[{label} | s={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}]",
+            leave=False,
+            dynamic_ncols=True,
+            disable=not cfg.show_progress,
+        )
+        for batch in pbar:
             e_src = batch["e_src"].to(device)
             pos_embs = batch["pos_embs"].to(device)
             pos_mask = batch["pos_mask"].to(device)
+            pos_doc_indices = batch["pos_doc_indices"].to(device)
             neg_embs = batch["neg_embs"].to(device)
             neg_mask = batch["neg_mask"].to(device)
             b_vec = batch["b_vec"].to(device)
@@ -684,22 +966,40 @@ def train_learning_to_select(
             optimizer.zero_grad()
             out = model.forward(e_src)
             l_rank = multi_positive_infonce_loss(
-                out.e_aligned, pos_embs, neg_embs, pos_mask=pos_mask, neg_mask=neg_mask, temperature=cfg.temperature
+                out.e_aligned,
+                pos_embs,
+                neg_embs,
+                pos_mask=pos_mask,
+                neg_mask=neg_mask,
+                temperature=cfg.temperature,
+                use_in_batch_negatives=cfg.use_in_batch_negatives,
+                pos_doc_indices=pos_doc_indices,
             )
             l_imp = coordinate_importance_loss(out.coord_logits, e_src, b_vec)
             l_reg = regularization_loss(out.e_aligned, e_orig=e_src, m=None)
             loss = l_rank + cfg.lambda_sel * l_imp + cfg.lambda_reg * l_reg
             loss.backward()
+            _clip_grads(model, cfg.grad_clip_norm)
             optimizer.step()
 
             running_loss += float(loss.item())
+            running_rank += float(l_rank.item())
+            running_reg += float(l_reg.item())
             steps += 1
+            if cfg.show_progress:
+                pbar.set_postfix(
+                    loss=f"{running_loss / steps:.4f}",
+                    rank=f"{running_rank / steps:.4f}",
+                    reg=f"{running_reg / steps:.4f}",
+                )
+
+        curr_lr = float(optimizer.param_groups[0]["lr"])
+        if scheduler is not None:
+            scheduler.step()
 
         dev_score, _ = _evaluate_dev_primary(
             model, dev_query_ids, e_dev, index, qrels, cfg.primary_metric, cfg.device
         )
-        history.append({"epoch": float(epoch), "train_loss": running_loss / max(steps, 1), f"dev_{cfg.primary_metric}": dev_score})
-
         if dev_score > best_metric:
             best_metric = dev_score
             best_epoch = epoch
@@ -707,8 +1007,30 @@ def train_learning_to_select(
             patience_counter = 0
         else:
             patience_counter += 1
-            if patience_counter >= cfg.early_stopping_patience:
-                break
+
+        avg_loss = running_loss / max(steps, 1)
+        avg_rank = running_rank / max(steps, 1)
+        avg_reg = running_reg / max(steps, 1)
+        history.append(
+            {
+                "epoch": float(epoch),
+                "lr": curr_lr,
+                "train_loss": avg_loss,
+                f"dev_{cfg.primary_metric}": dev_score,
+            }
+        )
+        if cfg.show_progress:
+            tqdm.write(
+                f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
+                f"loss={avg_loss:.4f} rank={avg_rank:.4f} reg={avg_reg:.4f} | "
+                f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | lr={curr_lr:.2e}"
+            )
+        if patience_counter >= cfg.early_stopping_patience:
+            break
 
     model.load_state_dict(best_state)
     return TrainResult(model=model, best_dev_metric=best_metric, best_epoch=best_epoch, seed=cfg.seed, history=history)
+
+
+# Alias for RawCoordinateQSEA (subclass of QSEAModule) so callers can import explicitly
+train_raw_coordinate_qsea = train_qsea

@@ -12,6 +12,8 @@ from qsea.losses.objectives import (
     margin_drop_penalty_loss,
     multi_positive_infonce_loss,
     regularization_loss,
+    residual_focused_regularization_loss,
+    selection_bce_loss,
 )
 from qsea.models.qsea import QSEAModule
 from qsea.utils.math_ops import safe_l2_norm
@@ -95,3 +97,114 @@ def test_gradient_flow_through_all_qsea_parameters() -> None:
     # Frozen buffers must not require gradients
     assert not model.v_l.requires_grad
     assert not model.u_r.requires_grad
+
+
+def test_in_batch_negatives_strictly_mask_colliding_positive_doc_ids() -> None:
+    tau = 0.2
+    # Two queries in the same batch:
+    # Query 0 has positive doc_idx=10 (emb d10)
+    # Query 1 has positive doc_idx=10 (COLLIDING with Query 0!) and doc_idx=20 (non-colliding d20)
+    e = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32)
+    d10 = torch.tensor([0.9, 0.4358899, 0.0], dtype=torch.float32)
+    d20 = torch.tensor([0.2, 0.9797959, 0.0], dtype=torch.float32)
+    h_neg = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32)
+
+    pos_embs = torch.stack(
+        [
+            torch.stack([d10, torch.zeros(3)]),  # query 0: 1 valid pos (doc 10) + 1 pad
+            torch.stack([d10, d20]),  # query 1: 2 valid pos (doc 10, doc 20)
+        ],
+        dim=0,
+    )
+    pos_mask = torch.tensor([[1.0, 0.0], [1.0, 1.0]])
+    pos_doc_indices = torch.tensor([[10, -1], [10, 20]], dtype=torch.long)
+    neg_embs = h_neg.view(1, 1, 3).expand(2, 1, 3).clone()
+
+    loss = multi_positive_infonce_loss(
+        e,
+        pos_embs,
+        neg_embs,
+        pos_mask=pos_mask,
+        temperature=tau,
+        use_in_batch_negatives=True,
+        pos_doc_indices=pos_doc_indices,
+    )
+
+    # Analytical expectation:
+    # Query 0: valid pos = d10 (score 0.9). Hard neg = h_neg (0.0).
+    #   In-batch candidates from Query 1: d10 (doc 10 -> COLLISION, MUST BE MASKED!), d20 (doc 20 -> score 0.2, INCLUDED).
+    s0_pos = 0.9 / tau
+    s0_negs = math.exp(0.0 / tau) + math.exp(0.2 / tau)
+    l_q0 = -math.log(math.exp(s0_pos) / (math.exp(s0_pos) + s0_negs))
+
+    # Query 1: valid pos = d10 (0.4358899), d20 (0.9797959). Hard neg = h_neg (0.0).
+    #   In-batch candidates from Query 0: d10 (doc 10 -> COLLISION with Query 1's P_1, MUST BE MASKED!), pad (-1 -> MASKED).
+    s1_neg = math.exp(0.0 / tau)
+    s1_p1 = 0.4358899 / tau
+    s1_p2 = 0.9797959 / tau
+    l_q1 = 0.5 * (
+        -math.log(math.exp(s1_p1) / (math.exp(s1_p1) + s1_neg))
+        - math.log(math.exp(s1_p2) / (math.exp(s1_p2) + s1_neg))
+    )
+    expected = 0.5 * (l_q0 + l_q1)
+    assert float(loss.item()) == pytest.approx(expected, rel=1e-5, abs=1e-5)
+
+
+def test_residual_focused_reg_zero_shift_penalty_at_mean_shift() -> None:
+    e_orig = safe_l2_norm(torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32))
+    v_l = torch.tensor([0.2, 0.3, 0.1], dtype=torch.float32)
+    e_at_mean = safe_l2_norm(e_orig + v_l.unsqueeze(0))
+    zero_res = torch.zeros_like(e_orig)
+
+    # Zero residual + e_aligned == norm(e_orig + v_L) + no mask -> exactly 0.0 penalty!
+    l_zero = residual_focused_regularization_loss(
+        e_aligned=e_at_mean,
+        e_orig=e_orig,
+        v_l=v_l,
+        residual_vec=zero_res,
+        m=None,
+        lambda_res=0.5,
+        lambda_shift=0.15,
+        eta_sparsity=0.03,
+    )
+    assert float(l_zero.item()) == pytest.approx(0.0, abs=1e-7)
+
+    # With mask m = 0.5 everywhere, penalty equals exactly eta_sparsity * 0.5
+    m_half = torch.full((2, 4), 0.5, dtype=torch.float32)
+    l_sparse = residual_focused_regularization_loss(
+        e_aligned=e_at_mean,
+        e_orig=e_orig,
+        v_l=v_l,
+        residual_vec=zero_res,
+        m=m_half,
+        lambda_res=0.5,
+        lambda_shift=0.15,
+        eta_sparsity=0.04,
+    )
+    assert float(l_sparse.item()) == pytest.approx(0.02, abs=1e-6)
+
+
+def test_gain_weighted_and_soft_selection_bce_losses() -> None:
+    # Coord 0 has large gain (|G|=1.0), Coord 1 has near-zero gain (|G|=1e-4)
+    gains = torch.tensor([[1.0, 1e-4]], dtype=torch.float32)
+    m_star = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
+
+    # Case A: wrong on high-gain coord 0, right on near-zero coord 1
+    logits_wrong_high = torch.tensor([[-3.0, 3.0]], dtype=torch.float32)
+    # Case B: right on high-gain coord 0, wrong on near-zero coord 1
+    logits_wrong_low = torch.tensor([[3.0, -3.0]], dtype=torch.float32)
+
+    # Unweighted BCE is identical for A and B, whereas gain_weighted_bce strongly penalizes A >> B
+    bce_a = selection_bce_loss(logits_wrong_high, m_star, gains=gains, mode="bce")
+    bce_b = selection_bce_loss(logits_wrong_low, m_star, gains=gains, mode="bce")
+    assert float(bce_a.item()) == pytest.approx(float(bce_b.item()), abs=1e-6)
+
+    gw_a = selection_bce_loss(logits_wrong_high, m_star, gains=gains, mode="gain_weighted_bce")
+    gw_b = selection_bce_loss(logits_wrong_low, m_star, gains=gains, mode="gain_weighted_bce")
+    assert float(gw_a.item()) > 10.0 * float(gw_b.item())
+
+    # Soft BCE produces finite loss with sigmoid(G / temp) targets
+    soft_loss = selection_bce_loss(
+        logits_wrong_low, m_star, gains=torch.tensor([[0.05, -0.05]]), mode="soft_bce", soft_sel_temp=0.01
+    )
+    assert torch.isfinite(soft_loss) and float(soft_loss.item()) > 0.0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -27,6 +28,7 @@ class QSEAOutput:
     gamma: torch.Tensor  # (B, 1) effective gate (single_gate, mean of two gates, or ones)
     gamma_global: torch.Tensor  # (B, 1) global shift gate gamma_g (equals gamma for single/no gate)
     gamma_residual: torch.Tensor  # (B, 1) residual gate gamma_r (equals gamma for single/no gate)
+    residual_vec: torch.Tensor | None = None  # (B, D) gated residual shift gamma_r * U_r (m * a)
 
     @property
     def e_prime(self) -> torch.Tensor:
@@ -49,15 +51,17 @@ class QSEAModule(BaseQueryAligner):
 
     Architectures:
       Shared MLP: h_i = GELU(W_h e_i + b_h) in R^h
-      a_i = W_a h_i + b_a in R^r, m_i = sigmoid(W_m h_i + b_m) in (0, 1)^r
+      a_i = W_a h_i + b_a (+ W_skip e_i if use_linear_skip) in R^r
+      m_i = sigmoid(W_m h_i + b_m) in (0, 1)^r
 
-      - single_gate (279,105 trainable params for D=1024, h=256, r=32):
+      - single_gate (279,105 trainable params for D=1024, h=256, r=32 with defaults):
           gamma_i = sigmoid(w_g^T h_i + b_g)
           e_i' = norm(e_i + gamma_i [v_L + U_r (m_i * a_i)])
 
-      - two_gate (279,362 trainable params for D=1024, h=256, r=32):
+      - two_gate (279,362 trainable params for D=1024, h=256, r=32 with defaults;
+                  279,364 with gate_r_confidence_features=True):
           gamma_{g,i} = sigmoid(w_g^T h_i + b_g)
-          gamma_{r,i} = sigmoid(w_r^T h_i + b_r)
+          gamma_{r,i} = sigmoid(w_r^T z_r + b_r)
           e_i' = norm(e_i + gamma_{g,i} v_L + gamma_{r,i} U_r (m_i * a_i))
 
       - no_gate:
@@ -76,6 +80,10 @@ class QSEAModule(BaseQueryAligner):
         gate_g_threshold: float | None = None,
         gate_r_threshold: float | None = None,
         dropout: float = 0.0,
+        init_gate_g_bias: float | None = None,
+        init_gate_r_bias: float | None = None,
+        gate_r_confidence_features: bool = False,
+        use_linear_skip: bool = False,
     ) -> None:
         super().__init__()
         if variant not in ("single_gate", "two_gate", "no_gate"):
@@ -86,6 +94,10 @@ class QSEAModule(BaseQueryAligner):
         self.rank = int(rank)
         self.variant: GateVariant = variant
         self.dropout_rate = float(dropout)
+        self.init_gate_g_bias = None if init_gate_g_bias is None else float(init_gate_g_bias)
+        self.init_gate_r_bias = None if init_gate_r_bias is None else float(init_gate_r_bias)
+        self.gate_r_confidence_features = bool(gate_r_confidence_features)
+        self.use_linear_skip = bool(use_linear_skip)
         self.gate_threshold = float(gate_threshold)
         self.gate_g_threshold = (
             float(gate_threshold) if gate_g_threshold is None else float(gate_g_threshold)
@@ -119,6 +131,11 @@ class QSEAModule(BaseQueryAligner):
         self.shared = nn.Linear(self.dim, self.hidden_dim, bias=True)
         self.dropout = nn.Dropout(p=self.dropout_rate) if self.dropout_rate > 0.0 else nn.Identity()
 
+        # Optional linear/Ridge skip connection for a_i
+        self.linear_skip: nn.Linear | None = (
+            nn.Linear(self.dim, self.rank, bias=False) if self.use_linear_skip else None
+        )
+
         # Coefficient and selection mask heads
         self.coef_head = nn.Linear(self.hidden_dim, self.rank, bias=True)
         self.mask_head = nn.Linear(self.hidden_dim, self.rank, bias=True)
@@ -128,14 +145,59 @@ class QSEAModule(BaseQueryAligner):
             self.gate_head: nn.Linear | None = nn.Linear(self.hidden_dim, 1, bias=True)
             self.gate_global_head: nn.Linear | None = None
             self.gate_residual_head: nn.Linear | None = None
+            if self.init_gate_g_bias is not None:
+                nn.init.constant_(self.gate_head.bias, self.init_gate_g_bias)
         elif self.variant == "two_gate":
             self.gate_head = None
             self.gate_global_head = nn.Linear(self.hidden_dim, 1, bias=True)
-            self.gate_residual_head = nn.Linear(self.hidden_dim, 1, bias=True)
+            gate_r_in_dim = self.hidden_dim + (2 if self.gate_r_confidence_features else 0)
+            self.gate_residual_head = nn.Linear(gate_r_in_dim, 1, bias=True)
+            if self.init_gate_g_bias is not None:
+                nn.init.constant_(self.gate_global_head.bias, self.init_gate_g_bias)
+            if self.init_gate_r_bias is not None:
+                nn.init.constant_(self.gate_residual_head.bias, self.init_gate_r_bias)
         else:  # no_gate
             self.gate_head = None
             self.gate_global_head = None
             self.gate_residual_head = None
+
+    def init_linear_skip_from_ridge(
+        self,
+        e_train: np.ndarray,
+        a_star_train: np.ndarray,
+        alpha: float = 10.0,
+        coef_head_scale: float = 0.1,
+    ) -> None:
+        """Fit closed-form Ridge (E^T E + alpha I)^{-1} E^T A^* on train and load into linear_skip."""
+        if self.linear_skip is None:
+            raise RuntimeError("init_linear_skip_from_ridge called when use_linear_skip=False.")
+        e_u = safe_l2_norm(np.asarray(e_train, dtype=np.float64), eps=EPS)
+        a_t = np.asarray(a_star_train, dtype=np.float64)
+        if e_u.ndim != 2 or e_u.shape[1] != self.dim:
+            raise ValueError(f"Expected e_train of shape (N, {self.dim}), got {e_u.shape}")
+        if a_t.ndim != 2 or a_t.shape != (e_u.shape[0], self.rank):
+            raise ValueError(f"Expected a_star_train of shape ({e_u.shape[0]}, {self.rank}), got {a_t.shape}")
+
+        lhs = e_u.T @ e_u + float(alpha) * np.eye(self.dim, dtype=np.float64)
+        rhs = e_u.T @ a_t
+        w_ridge = np.linalg.solve(lhs, rhs)  # (D, r)
+
+        with torch.no_grad():
+            w_tensor = torch.from_numpy(w_ridge.T.astype(np.float32)).to(
+                device=self.linear_skip.weight.device,
+                dtype=self.linear_skip.weight.dtype,
+            )
+            self.linear_skip.weight.copy_(w_tensor)
+            self.coef_head.weight.mul_(float(coef_head_scale))
+            if self.coef_head.bias is not None:
+                self.coef_head.bias.mul_(float(coef_head_scale))
+
+    def set_gate_heads_trainable(self, trainable: bool) -> None:
+        """Freeze or unfreeze gate head parameters (used during Phase 1 warm-up)."""
+        for head in (self.gate_head, self.gate_global_head, self.gate_residual_head):
+            if head is not None:
+                for p in head.parameters():
+                    p.requires_grad = bool(trainable)
 
     def set_gate_threshold(self, threshold: float) -> None:
         """Set inference-only gate threshold (sets both theta_g and theta_r for two_gate)."""
@@ -165,6 +227,13 @@ class QSEAModule(BaseQueryAligner):
             return torch.where(gate < threshold, torch.zeros_like(gate), gate)
         return gate
 
+    @staticmethod
+    def _normalized_mask_entropy(m: torch.Tensor) -> torch.Tensor:
+        """Compute detached normalized binary entropy in [0, 1] for mask confidence features."""
+        m_det = m.detach().clamp(min=1e-7, max=1.0 - 1e-7)
+        ent = -(m_det * torch.log(m_det) + (1.0 - m_det) * torch.log(1.0 - m_det))
+        return ent.mean(dim=-1, keepdim=True) / math.log(2.0)
+
     def forward(
         self,
         e: torch.Tensor,
@@ -178,6 +247,8 @@ class QSEAModule(BaseQueryAligner):
         h = self.dropout(F.gelu(self.shared(e_unit)))
 
         a = self.coef_head(h)  # (B, r)
+        if self.linear_skip is not None:
+            a = a + self.linear_skip(e_unit)
         m_logits = self.mask_head(h)  # (B, r)
         m = torch.sigmoid(m_logits) if override_mask is None else override_mask
 
@@ -196,7 +267,8 @@ class QSEAModule(BaseQueryAligner):
             gamma = self._apply_threshold(gamma_raw, self.gate_threshold)
             gamma_global = gamma
             gamma_residual = gamma
-            delta = gamma * (v_l_row + residual_shift)
+            residual_vec = gamma * residual_shift
+            delta = gamma * v_l_row + residual_vec
         elif self.variant == "two_gate":
             assert self.gate_global_head is not None and self.gate_residual_head is not None
             if override_gamma_g is not None:
@@ -211,18 +283,26 @@ class QSEAModule(BaseQueryAligner):
             elif override_gamma is not None:
                 raw_r = override_gamma
             else:
-                raw_r = torch.sigmoid(self.gate_residual_head(h))
+                if self.gate_r_confidence_features:
+                    a_norm = torch.linalg.vector_norm(a.detach(), ord=2, dim=-1, keepdim=True)
+                    mask_ent = self._normalized_mask_entropy(m)
+                    gate_r_in = torch.cat([h, a_norm, mask_ent], dim=-1)
+                else:
+                    gate_r_in = h
+                raw_r = torch.sigmoid(self.gate_residual_head(gate_r_in))
 
             gamma_global = self._apply_threshold(raw_g, self.gate_g_threshold)
             gamma_residual = self._apply_threshold(raw_r, self.gate_r_threshold)
             gamma = 0.5 * (gamma_global + gamma_residual)
-            delta = gamma_global * v_l_row + gamma_residual * residual_shift
+            residual_vec = gamma_residual * residual_shift
+            delta = gamma_global * v_l_row + residual_vec
         else:  # no_gate
             ones = torch.ones((e_unit.shape[0], 1), dtype=e_unit.dtype, device=e_unit.device)
             gamma = ones if override_gamma is None else override_gamma
             gamma_global = gamma
             gamma_residual = gamma
-            delta = v_l_row + residual_shift
+            residual_vec = residual_shift
+            delta = v_l_row + residual_vec
 
         e_aligned = safe_l2_norm(e_unit + delta, eps=EPS)
         return QSEAOutput(
@@ -233,6 +313,7 @@ class QSEAModule(BaseQueryAligner):
             gamma=gamma,
             gamma_global=gamma_global,
             gamma_residual=gamma_residual,
+            residual_vec=residual_vec,
         )
 
     def transform(self, e: torch.Tensor) -> torch.Tensor:

@@ -254,6 +254,146 @@ def test_gpu_config_and_gitignore_rules() -> None:
     assert full_cfg["model"]["dropout"] == pytest.approx(0.1)
     assert full_cfg["model"]["gate_modes"] == ["single_gate", "two_gate"]
 
+    v2_cfg = load_config(repo_root / "configs" / "mmarco_e5_full_colab_l4_v2.yaml")
+    assert v2_cfg["output_dir"] == full_cfg["output_dir"]
+    assert v2_cfg["encoding"]["corpus_cache_dir"] == full_cfg["encoding"]["corpus_cache_dir"]
+    assert v2_cfg["model"]["use_linear_skip"] is True
+    assert v2_cfg["model"]["init_linear_skip_ridge"] is True
+    assert v2_cfg["model"]["gate_r_confidence_features"] is True
+    assert v2_cfg["loss"]["use_in_batch_negatives"] is True
+    assert v2_cfg["loss"]["reg_mode"] == "residual_focused"
+    assert v2_cfg["loss"]["sel_loss_mode"] == "gain_weighted_bce"
+    assert v2_cfg["training"]["lr_scheduler"] == "cosine"
+    assert v2_cfg["training"]["show_progress"] is True
+
+
+def test_v2_training_upgrades_and_tqdm_progress_modes(tmp_path: Path) -> None:
+    from qsea.models.baselines import LowRankMapper
+    from qsea.training.trainer import train_low_rank_mapper
+
+    syn = generate_synthetic_clir_dataset(
+        lang="syn_v2",
+        dim=24,
+        n_train=64,
+        n_dev=24,
+        n_test=24,
+        n_corpus=120,
+        true_rank=6,
+        seed=11,
+    )
+    bundle = syn.split_bundle
+    doc_to_idx = {d: i for i, d in enumerate(syn.corpus_ids)}
+    index = FaissIndex.from_embeddings(syn.corpus_embeddings, doc_ids=syn.corpus_ids)
+    hn_train = mine_hard_negatives(
+        bundle.train_ids, syn.src_query_embeddings["train"], index, bundle.qrels, num_negatives=6, min_rank=2
+    )
+    space = fit_alignment_space(
+        syn.src_query_embeddings["train"],
+        syn.en_query_embeddings["train"],
+        rank=6,
+        lang="syn_v2",
+        backbone="synthetic-encoder",
+        query_ids=bundle.train_ids,
+    )
+    oracle_tr = build_oracle_targets(
+        "train",
+        bundle.train_ids,
+        syn.src_query_embeddings["train"],
+        syn.en_query_embeddings["train"],
+        bundle.qrels,
+        hn_train.query_to_negatives,
+        doc_to_idx,
+        syn.corpus_embeddings,
+        space,
+    )
+    ds = QSEATrainingDataset(
+        bundle.train_ids,
+        syn.src_query_embeddings["train"],
+        syn.en_query_embeddings["train"],
+        bundle.qrels,
+        hn_train.query_to_negatives,
+        doc_to_idx,
+        syn.corpus_embeddings,
+        oracle_tr,
+    )
+
+    for show_prog in (False, True):
+        model = QSEAModule(
+            dim=24,
+            hidden_dim=24,
+            rank=6,
+            v_l=space.v_l,
+            u_r=space.u_r,
+            variant="two_gate",
+            dropout=0.1,
+            init_gate_g_bias=1.0,
+            init_gate_r_bias=-1.5,
+            gate_r_confidence_features=True,
+            use_linear_skip=True,
+        )
+        model.init_linear_skip_from_ridge(syn.src_query_embeddings["train"], oracle_tr.a_star, alpha=10.0)
+        cfg = TrainConfig(
+            lr=1e-3,
+            min_lr=1e-5,
+            lr_scheduler="cosine",
+            grad_clip_norm=1.0,
+            batch_size=32,
+            warmup_epochs=1,
+            joint_epochs=2,
+            use_in_batch_negatives=True,
+            reg_mode="residual_focused",
+            lambda_res=0.5,
+            lambda_shift=0.15,
+            eta_sparsity=0.03,
+            sel_loss_mode="gain_weighted_bce",
+            show_progress=show_prog,
+            gate_g_threshold_grid=(0.0, 0.4),
+            gate_r_threshold_grid=(0.0, 0.4),
+            seed=42,
+        )
+        res = train_qsea(
+            model, ds, bundle.dev_ids, syn.src_query_embeddings["dev"], index, bundle.qrels, cfg
+        )
+        assert res.best_dev_metric >= 0.0
+        # Gate heads must be unfrozen at the end of Phase 2
+        assert all(p.requires_grad for p in res.model.parameters())
+
+    # Symmetric LowRankMapper with linear skip + residual_focused reg + in-batch negatives
+    lrm = LowRankMapper(
+        dim=24,
+        hidden_dim=24,
+        rank=6,
+        v_l=space.v_l,
+        u_r=space.u_r,
+        variant="two_gate",
+        dropout=0.1,
+        init_gate_g_bias=1.0,
+        init_gate_r_bias=-1.5,
+        use_linear_skip=True,
+    )
+    lrm.init_linear_skip_from_ridge(syn.src_query_embeddings["train"], oracle_tr.a_star, alpha=10.0)
+    lrm_res = train_low_rank_mapper(
+        lrm,
+        ds,
+        bundle.dev_ids,
+        syn.src_query_embeddings["dev"],
+        index,
+        bundle.qrels,
+        TrainConfig(
+            lr=1e-3,
+            lr_scheduler="cosine",
+            grad_clip_norm=1.0,
+            batch_size=32,
+            warmup_epochs=1,
+            joint_epochs=2,
+            use_in_batch_negatives=True,
+            reg_mode="residual_focused",
+            show_progress=False,
+            seed=42,
+        ),
+    )
+    assert lrm_res.best_dev_metric >= 0.0
+
 
 def test_sharded_store_exact_chunked_search_and_dropout_param_count(tmp_path: Path) -> None:
     from qsea.encoding.index import ShardedCorpusIndex

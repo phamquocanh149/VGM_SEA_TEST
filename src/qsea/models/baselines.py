@@ -137,6 +137,7 @@ class LowRankOutput:
     e_aligned: torch.Tensor
     a: torch.Tensor
     gamma: torch.Tensor
+    residual_vec: torch.Tensor | None = None
 
 
 class LowRankMapper(BaseQueryAligner):
@@ -150,12 +151,20 @@ class LowRankMapper(BaseQueryAligner):
         v_l: np.ndarray | torch.Tensor | None = None,
         u_r: np.ndarray | torch.Tensor | None = None,
         variant: GateVariant = "single_gate",
+        dropout: float = 0.0,
+        init_gate_g_bias: float | None = None,
+        init_gate_r_bias: float | None = None,
+        use_linear_skip: bool = False,
     ) -> None:
         super().__init__()
         self.dim = int(dim)
         self.hidden_dim = int(hidden_dim)
         self.rank = int(rank)
         self.variant: GateVariant = variant
+        self.dropout_rate = float(dropout)
+        self.init_gate_g_bias = None if init_gate_g_bias is None else float(init_gate_g_bias)
+        self.init_gate_r_bias = None if init_gate_r_bias is None else float(init_gate_r_bias)
+        self.use_linear_skip = bool(use_linear_skip)
 
         v_l_t = (
             torch.zeros(self.dim, dtype=torch.float32)
@@ -171,43 +180,90 @@ class LowRankMapper(BaseQueryAligner):
         self.register_buffer("u_r", u_r_t)
 
         self.shared = nn.Linear(self.dim, self.hidden_dim, bias=True)
+        self.dropout = nn.Dropout(p=self.dropout_rate) if self.dropout_rate > 0.0 else nn.Identity()
+        self.linear_skip: nn.Linear | None = (
+            nn.Linear(self.dim, self.rank, bias=False) if self.use_linear_skip else None
+        )
         self.coef_head = nn.Linear(self.hidden_dim, self.rank, bias=True)
         if variant == "single_gate":
             self.gate_head: nn.Linear | None = nn.Linear(self.hidden_dim, 1, bias=True)
             self.gate_global_head: nn.Linear | None = None
             self.gate_residual_head: nn.Linear | None = None
+            if self.init_gate_g_bias is not None:
+                nn.init.constant_(self.gate_head.bias, self.init_gate_g_bias)
         elif variant == "two_gate":
             self.gate_head = None
             self.gate_global_head = nn.Linear(self.hidden_dim, 1, bias=True)
             self.gate_residual_head = nn.Linear(self.hidden_dim, 1, bias=True)
+            if self.init_gate_g_bias is not None:
+                nn.init.constant_(self.gate_global_head.bias, self.init_gate_g_bias)
+            if self.init_gate_r_bias is not None:
+                nn.init.constant_(self.gate_residual_head.bias, self.init_gate_r_bias)
         else:
             self.gate_head = None
             self.gate_global_head = None
             self.gate_residual_head = None
 
+    def init_linear_skip_from_ridge(
+        self,
+        e_train: np.ndarray,
+        a_star_train: np.ndarray,
+        alpha: float = 10.0,
+        coef_head_scale: float = 0.1,
+    ) -> None:
+        """Fit closed-form Ridge (E^T E + alpha I)^{-1} E^T A^* on train and load into linear_skip."""
+        if self.linear_skip is None:
+            raise RuntimeError("init_linear_skip_from_ridge called when use_linear_skip=False.")
+        e_u = safe_l2_norm(np.asarray(e_train, dtype=np.float64), eps=EPS)
+        a_t = np.asarray(a_star_train, dtype=np.float64)
+        lhs = e_u.T @ e_u + float(alpha) * np.eye(self.dim, dtype=np.float64)
+        rhs = e_u.T @ a_t
+        w_ridge = np.linalg.solve(lhs, rhs)  # (D, r)
+        with torch.no_grad():
+            w_tensor = torch.from_numpy(w_ridge.T.astype(np.float32)).to(
+                device=self.linear_skip.weight.device,
+                dtype=self.linear_skip.weight.dtype,
+            )
+            self.linear_skip.weight.copy_(w_tensor)
+            self.coef_head.weight.mul_(float(coef_head_scale))
+            if self.coef_head.bias is not None:
+                self.coef_head.bias.mul_(float(coef_head_scale))
+
+    def set_gate_heads_trainable(self, trainable: bool) -> None:
+        """Freeze or unfreeze gate head parameters during Phase 1 warm-up."""
+        for head in (self.gate_head, self.gate_global_head, self.gate_residual_head):
+            if head is not None:
+                for p in head.parameters():
+                    p.requires_grad = bool(trainable)
+
     def forward(self, e: torch.Tensor) -> LowRankOutput:
         e_unit = safe_l2_norm(e, eps=EPS)
-        h = F.gelu(self.shared(e_unit))
+        h = self.dropout(F.gelu(self.shared(e_unit)))
         a = self.coef_head(h)
+        if self.linear_skip is not None:
+            a = a + self.linear_skip(e_unit)
         residual_shift = a @ self.u_r.t()
         v_l_row = self.v_l.unsqueeze(0)
 
         if self.variant == "single_gate":
             assert self.gate_head is not None
             gamma = torch.sigmoid(self.gate_head(h))
-            delta = gamma * (v_l_row + residual_shift)
+            residual_vec = gamma * residual_shift
+            delta = gamma * v_l_row + residual_vec
         elif self.variant == "two_gate":
             assert self.gate_global_head is not None and self.gate_residual_head is not None
             gg = torch.sigmoid(self.gate_global_head(h))
             gr = torch.sigmoid(self.gate_residual_head(h))
             gamma = 0.5 * (gg + gr)
-            delta = gg * v_l_row + gr * residual_shift
+            residual_vec = gr * residual_shift
+            delta = gg * v_l_row + residual_vec
         else:
             gamma = torch.ones((e_unit.shape[0], 1), dtype=e_unit.dtype, device=e_unit.device)
-            delta = v_l_row + residual_shift
+            residual_vec = residual_shift
+            delta = v_l_row + residual_vec
 
         e_aligned = safe_l2_norm(e_unit + delta, eps=EPS)
-        return LowRankOutput(e_aligned=e_aligned, a=a, gamma=gamma)
+        return LowRankOutput(e_aligned=e_aligned, a=a, gamma=gamma, residual_vec=residual_vec)
 
     def transform(self, e: torch.Tensor) -> torch.Tensor:
         return self.forward(e).e_aligned
@@ -292,6 +348,11 @@ class RawCoordinateQSEA(QSEAModule):
         v_l: np.ndarray | torch.Tensor | None = None,
         variant: GateVariant = "single_gate",
         gate_threshold: float = 0.0,
+        dropout: float = 0.0,
+        init_gate_g_bias: float | None = None,
+        init_gate_r_bias: float | None = None,
+        gate_r_confidence_features: bool = False,
+        use_linear_skip: bool = False,
     ) -> None:
         super().__init__(
             dim=dim,
@@ -301,6 +362,11 @@ class RawCoordinateQSEA(QSEAModule):
             u_r=torch.eye(dim, dtype=torch.float32),
             variant=variant,
             gate_threshold=gate_threshold,
+            dropout=dropout,
+            init_gate_g_bias=init_gate_g_bias,
+            init_gate_r_bias=init_gate_r_bias,
+            gate_r_confidence_features=gate_r_confidence_features,
+            use_linear_skip=use_linear_skip,
         )
 
 

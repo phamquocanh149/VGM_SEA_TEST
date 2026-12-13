@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from tqdm.auto import tqdm
 
 from qsea.data.mmarco import load_split_bundle
 from qsea.data.schemas import OracleTargets
@@ -35,7 +36,7 @@ def resolve_gate_modes(config: dict[str, Any], gate_mode_arg: str | None = None)
     return [str(mcfg.get("variant", "single_gate"))]  # type: ignore[list-item]
 
 
-def _make_train_config(config: dict[str, Any], seed: int) -> TrainConfig:
+def _make_train_config(config: dict[str, Any], seed: int, run_label: str = "") -> TrainConfig:
     tcfg = config["training"]
     lcfg = config["loss"]
     mcfg = config["model"]
@@ -43,10 +44,19 @@ def _make_train_config(config: dict[str, Any], seed: int) -> TrainConfig:
     device = str(tcfg.get("device", "cpu"))
     if device == "cuda" and not torch.cuda.is_available():
         device = "cpu"
+    grid_single = tuple(
+        float(x)
+        for x in mcfg.get(
+            "gate_threshold_grid", [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5]
+        )
+    )
     grid_g = tuple(float(x) for x in tg_cfg.get("gate_g_threshold_grid", [0.0, 0.1, 0.2, 0.3, 0.5]))
     grid_r = tuple(float(x) for x in tg_cfg.get("gate_r_threshold_grid", [0.0, 0.1, 0.2, 0.3, 0.5]))
     return TrainConfig(
         lr=float(tcfg.get("lr", 3e-4)),
+        min_lr=float(tcfg.get("min_lr", 1e-5)),
+        lr_scheduler=str(tcfg.get("lr_scheduler", "none")),
+        grad_clip_norm=float(tcfg.get("grad_clip_norm", 1.0)),
         weight_decay=float(tcfg.get("weight_decay", 1e-2)),
         batch_size=int(tcfg.get("batch_size", 128)),
         warmup_epochs=int(tcfg.get("warmup_epochs", 2)),
@@ -55,15 +65,24 @@ def _make_train_config(config: dict[str, Any], seed: int) -> TrainConfig:
         primary_metric=str(tcfg.get("primary_metric", "mrr@10")),
         device=device,
         temperature=float(lcfg.get("temperature", 0.05)),
+        use_in_batch_negatives=bool(lcfg.get("use_in_batch_negatives", False)),
         lambda_en=float(lcfg.get("lambda_en", 0.2)),
         lambda_coef=float(lcfg.get("lambda_coef", 0.5)),
         lambda_sel=float(lcfg.get("lambda_sel", 0.5)),
+        sel_loss_mode=str(lcfg.get("sel_loss_mode", "bce")),
+        soft_sel_temp=float(lcfg.get("soft_sel_temp", 0.01)),
+        reg_mode=str(lcfg.get("reg_mode", "origin")),
         lambda_reg=float(lcfg.get("lambda_reg", 0.05)),
+        lambda_res=float(lcfg.get("lambda_res", 0.5)),
+        lambda_shift=float(lcfg.get("lambda_shift", 0.15)),
         eta_sparsity=float(lcfg.get("eta_sparsity", 0.1)),
         lambda_margin=float(lcfg.get("lambda_margin", 0.0)),
         tune_gate_threshold=bool(mcfg.get("tune_gate_threshold", True)),
+        gate_threshold_grid=grid_single,
         gate_g_threshold_grid=grid_g,
         gate_r_threshold_grid=grid_r,
+        show_progress=bool(tcfg.get("show_progress", True)),
+        run_label=run_label,
         seed=seed,
     )
 
@@ -75,6 +94,13 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
     enc_cfg = config.get("encoding", {})
     index_type = str(enc_cfg.get("index_type", "flat_ip"))
     dropout = float(mcfg.get("dropout", 0.0))
+    use_linear_skip = bool(mcfg.get("use_linear_skip", False))
+    init_linear_skip_ridge = bool(mcfg.get("init_linear_skip_ridge", False))
+    ridge_skip_alpha = float(mcfg.get("ridge_skip_alpha", 10.0))
+    init_gate_g_bias = mcfg.get("init_gate_g_bias")
+    init_gate_r_bias = mcfg.get("init_gate_r_bias")
+    gate_r_confidence_features = bool(mcfg.get("gate_r_confidence_features", False))
+    show_progress = bool(config["training"].get("show_progress", True))
     seeds = [int(s) for s in config.get("seeds", [42, 123, 2026])]
     gate_modes = resolve_gate_modes(config, gate_mode_arg=gate_mode)
 
@@ -118,10 +144,14 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
         else:
             corpus_store = raw_corpus_store
 
+        e_tr_np = np.asarray(e_tr.embeddings, dtype=np.float32)
+        z_tr_np = np.asarray(z_tr.embeddings, dtype=np.float32)
+        e_dv_np = np.asarray(e_dv.embeddings, dtype=np.float32)
+
         train_ds = QSEATrainingDataset(
             query_ids=e_tr.ids,
-            e_src=np.asarray(e_tr.embeddings, dtype=np.float32),
-            z_en=np.asarray(z_tr.embeddings, dtype=np.float32),
+            e_src=e_tr_np,
+            z_en=z_tr_np,
             qrels=bundle.qrels,
             hard_negatives=hn_train,
             doc_id_to_idx=corpus_store.id_to_idx,
@@ -129,92 +159,116 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
             oracle_targets=oracle_train,
         )
 
-        for mode in gate_modes:
+        jobs = [(mode, seed) for mode in gate_modes for seed in seeds]
+        outer_pbar = tqdm(
+            jobs,
+            desc=f"[06_train_qsea | {lang}]",
+            dynamic_ncols=True,
+            disable=not show_progress,
+        )
+        for mode, seed in outer_pbar:
             ckpt_dir = lang_dir / "checkpoints" / f"qsea_{mode}"
             ckpt_dir.mkdir(parents=True, exist_ok=True)
+            outer_pbar.set_postfix(mode=mode, seed=seed)
 
-            for seed in seeds:
-                tcfg = _make_train_config(config, seed=seed)
-                model = QSEAModule(
-                    dim=space.dim,
-                    hidden_dim=int(mcfg.get("hidden_dim", 256)),
-                    rank=space.rank,
-                    v_l=space.v_l,
-                    u_r=space.u_r,
-                    variant=mode,
-                    gate_threshold=float(mcfg.get("gate_threshold", 0.0)),
-                    gate_g_threshold=float(tg_cfg.get("gate_g_threshold", 0.0))
-                    if mode == "two_gate"
-                    else None,
-                    gate_r_threshold=float(tg_cfg.get("gate_r_threshold", 0.0))
-                    if mode == "two_gate"
-                    else None,
-                    dropout=dropout,
+            tcfg = _make_train_config(config, seed=seed, run_label=f"{lang}:{mode}")
+            model = QSEAModule(
+                dim=space.dim,
+                hidden_dim=int(mcfg.get("hidden_dim", 256)),
+                rank=space.rank,
+                v_l=space.v_l,
+                u_r=space.u_r,
+                variant=mode,
+                gate_threshold=float(mcfg.get("gate_threshold", 0.0)),
+                gate_g_threshold=float(tg_cfg.get("gate_g_threshold", 0.0))
+                if mode == "two_gate"
+                else None,
+                gate_r_threshold=float(tg_cfg.get("gate_r_threshold", 0.0))
+                if mode == "two_gate"
+                else None,
+                dropout=dropout,
+                init_gate_g_bias=init_gate_g_bias,
+                init_gate_r_bias=init_gate_r_bias if mode == "two_gate" else None,
+                gate_r_confidence_features=(gate_r_confidence_features and mode == "two_gate"),
+                use_linear_skip=use_linear_skip,
+            )
+            if use_linear_skip and init_linear_skip_ridge:
+                model.init_linear_skip_from_ridge(
+                    e_train=e_tr_np,
+                    a_star_train=oracle_train.a_star,
+                    alpha=ridge_skip_alpha,
                 )
-                result = train_qsea(
-                    model=model,
-                    train_dataset=train_ds,
-                    dev_query_ids=e_dv.ids,
-                    e_dev=np.asarray(e_dv.embeddings, dtype=np.float32),
-                    index=index,
-                    qrels=bundle.qrels,
-                    cfg=tcfg,
-                    dev_m_star=dev_m_star,
+
+            result = train_qsea(
+                model=model,
+                train_dataset=train_ds,
+                dev_query_ids=e_dv.ids,
+                e_dev=e_dv_np,
+                index=index,  # type: ignore[arg-type]
+                qrels=bundle.qrels,
+                cfg=tcfg,
+                dev_m_star=dev_m_star,
+            )
+            ckpt_path = ckpt_dir / f"seed_{seed}.pt"
+            torch.save(
+                {
+                    "state_dict": result.model.cpu().state_dict(),
+                    "dim": space.dim,
+                    "hidden_dim": int(mcfg.get("hidden_dim", 256)),
+                    "rank": space.rank,
+                    "variant": mode,
+                    "gate_threshold": float(result.extra.get("tuned_gate_threshold", 0.0)),
+                    "gate_g_threshold": float(result.extra.get("tuned_gate_g_threshold", 0.0)),
+                    "gate_r_threshold": float(result.extra.get("tuned_gate_r_threshold", 0.0)),
+                    "dropout": dropout,
+                    "init_gate_g_bias": init_gate_g_bias,
+                    "init_gate_r_bias": init_gate_r_bias if mode == "two_gate" else None,
+                    "gate_r_confidence_features": (gate_r_confidence_features and mode == "two_gate"),
+                    "use_linear_skip": use_linear_skip,
+                    "trainable_params": result.model.count_trainable_parameters(),
+                    "best_dev_metric": result.best_dev_metric,
+                    "best_epoch": result.best_epoch,
+                    "seed": seed,
+                },
+                ckpt_path,
+            )
+            save_json(
+                {
+                    "variant": mode,
+                    "seed": seed,
+                    "best_dev_metric": result.best_dev_metric,
+                    "best_epoch": result.best_epoch,
+                    "tuned_gate_threshold": result.extra.get("tuned_gate_threshold", 0.0),
+                    "tuned_gate_g_threshold": result.extra.get("tuned_gate_g_threshold", 0.0),
+                    "tuned_gate_r_threshold": result.extra.get("tuned_gate_r_threshold", 0.0),
+                    "use_linear_skip": use_linear_skip,
+                    "gate_r_confidence_features": (gate_r_confidence_features and mode == "two_gate"),
+                    "trainable_params": result.model.count_trainable_parameters(),
+                    "dev_diagnostics": result.extra.get("dev_diagnostics", {}),
+                    "history": result.history,
+                },
+                ckpt_dir / f"seed_{seed}_meta.json",
+            )
+            dev_diag = result.extra.get("dev_diagnostics", {})
+            if mode == "two_gate":
+                tqdm.write(
+                    f"[06_train_qsea:{mode}] '{lang}' seed={seed}: "
+                    f"best_dev_{tcfg.primary_metric}={result.best_dev_metric:.4f} "
+                    f"(epoch={result.best_epoch}, "
+                    f"theta_g={result.extra.get('tuned_gate_g_threshold', 0.0):.2f}, "
+                    f"theta_r={result.extra.get('tuned_gate_r_threshold', 0.0):.2f}, "
+                    f"rho={dev_diag.get('mean_residual_share', 0.0):.3f}, "
+                    f"corr={dev_diag.get('corr_gamma_g_gamma_r', 0.0):+.3f}, "
+                    f"params={result.model.count_trainable_parameters()})"
                 )
-                ckpt_path = ckpt_dir / f"seed_{seed}.pt"
-                torch.save(
-                    {
-                        "state_dict": result.model.cpu().state_dict(),
-                        "dim": space.dim,
-                        "hidden_dim": int(mcfg.get("hidden_dim", 256)),
-                        "rank": space.rank,
-                        "variant": mode,
-                        "gate_threshold": float(result.extra.get("tuned_gate_threshold", 0.0)),
-                        "gate_g_threshold": float(result.extra.get("tuned_gate_g_threshold", 0.0)),
-                        "gate_r_threshold": float(result.extra.get("tuned_gate_r_threshold", 0.0)),
-                        "dropout": dropout,
-                        "trainable_params": result.model.count_trainable_parameters(),
-                        "best_dev_metric": result.best_dev_metric,
-                        "best_epoch": result.best_epoch,
-                        "seed": seed,
-                    },
-                    ckpt_path,
+            else:
+                tqdm.write(
+                    f"[06_train_qsea:{mode}] '{lang}' seed={seed}: "
+                    f"best_dev_{tcfg.primary_metric}={result.best_dev_metric:.4f} "
+                    f"(epoch={result.best_epoch}, "
+                    f"theta={result.extra.get('tuned_gate_threshold', 0.0):.2f}, "
+                    f"params={result.model.count_trainable_parameters()})"
                 )
-                save_json(
-                    {
-                        "variant": mode,
-                        "seed": seed,
-                        "best_dev_metric": result.best_dev_metric,
-                        "best_epoch": result.best_epoch,
-                        "tuned_gate_threshold": result.extra.get("tuned_gate_threshold", 0.0),
-                        "tuned_gate_g_threshold": result.extra.get("tuned_gate_g_threshold", 0.0),
-                        "tuned_gate_r_threshold": result.extra.get("tuned_gate_r_threshold", 0.0),
-                        "trainable_params": result.model.count_trainable_parameters(),
-                        "dev_diagnostics": result.extra.get("dev_diagnostics", {}),
-                        "history": result.history,
-                    },
-                    ckpt_dir / f"seed_{seed}_meta.json",
-                )
-                dev_diag = result.extra.get("dev_diagnostics", {})
-                if mode == "two_gate":
-                    print(
-                        f"[06_train_qsea:{mode}] '{lang}' seed={seed}: "
-                        f"best_dev_{tcfg.primary_metric}={result.best_dev_metric:.4f} "
-                        f"(epoch={result.best_epoch}, "
-                        f"theta_g={result.extra.get('tuned_gate_g_threshold', 0.0):.2f}, "
-                        f"theta_r={result.extra.get('tuned_gate_r_threshold', 0.0):.2f}, "
-                        f"rho={dev_diag.get('mean_residual_share', 0.0):.3f}, "
-                        f"corr={dev_diag.get('corr_gamma_g_gamma_r', 0.0):+.3f}, "
-                        f"params={result.model.count_trainable_parameters()})"
-                    )
-                else:
-                    print(
-                        f"[06_train_qsea:{mode}] '{lang}' seed={seed}: "
-                        f"best_dev_{tcfg.primary_metric}={result.best_dev_metric:.4f} "
-                        f"(epoch={result.best_epoch}, "
-                        f"theta={result.extra.get('tuned_gate_threshold', 0.0):.2f}, "
-                        f"params={result.model.count_trainable_parameters()})"
-                    )
 
 
 def main() -> None:

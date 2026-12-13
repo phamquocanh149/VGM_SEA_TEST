@@ -60,6 +60,10 @@ def _load_qsea(ckpt_path: Path, space: AlignmentSpace) -> QSEAModule:
         gate_g_threshold=float(payload.get("gate_g_threshold", payload.get("gate_threshold", 0.0))),
         gate_r_threshold=float(payload.get("gate_r_threshold", payload.get("gate_threshold", 0.0))),
         dropout=float(payload.get("dropout", 0.0)),
+        init_gate_g_bias=payload.get("init_gate_g_bias"),
+        init_gate_r_bias=payload.get("init_gate_r_bias"),
+        gate_r_confidence_features=bool(payload.get("gate_r_confidence_features", False)),
+        use_linear_skip=bool(payload.get("use_linear_skip", False)),
     )
     model.load_state_dict(payload["state_dict"])
     model.eval()
@@ -382,6 +386,10 @@ def run_evaluation(config: dict[str, Any], gate_mode: str | None = None) -> dict
                     v_l=space.v_l,
                     u_r=space.u_r,
                     variant=lrm_ckpt.get("variant", "single_gate"),
+                    dropout=float(lrm_ckpt.get("dropout", 0.0)),
+                    init_gate_g_bias=lrm_ckpt.get("init_gate_g_bias"),
+                    init_gate_r_bias=lrm_ckpt.get("init_gate_r_bias"),
+                    use_linear_skip=bool(lrm_ckpt.get("use_linear_skip", False)),
                 )
                 lrm_m.load_state_dict(lrm_ckpt["state_dict"])
                 seed_models["LowRankMapper"] = lrm_m
@@ -401,6 +409,11 @@ def run_evaluation(config: dict[str, Any], gate_mode: str | None = None) -> dict
                     hidden_dim=int(raw_ckpt["hidden_dim"]),
                     v_l=space.v_l,
                     variant=raw_ckpt.get("variant", "single_gate"),
+                    dropout=float(raw_ckpt.get("dropout", 0.0)),
+                    init_gate_g_bias=raw_ckpt.get("init_gate_g_bias"),
+                    init_gate_r_bias=raw_ckpt.get("init_gate_r_bias"),
+                    gate_r_confidence_features=bool(raw_ckpt.get("gate_r_confidence_features", False)),
+                    use_linear_skip=bool(raw_ckpt.get("use_linear_skip", False)),
                 )
                 raw_m.load_state_dict(raw_ckpt["state_dict"])
                 seed_models["RawCoordinateQSEA"] = raw_m

@@ -8,6 +8,7 @@ from qsea.losses.objectives import (
     margin_drop_penalty_loss,
     multi_positive_infonce_loss,
     regularization_loss,
+    residual_focused_regularization_loss,
     selection_bce_loss,
     soft_english_reference_loss,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "margin_drop_penalty_loss",
     "multi_positive_infonce_loss",
     "regularization_loss",
+    "residual_focused_regularization_loss",
     "selection_bce_loss",
     "soft_english_reference_loss",
 ]
