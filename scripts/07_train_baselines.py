@@ -9,7 +9,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from tqdm.auto import tqdm
 
 from qsea.data.mmarco import load_split_bundle
 from qsea.data.schemas import OracleTargets
@@ -85,7 +84,6 @@ def run_train_baselines(config: dict[str, Any]) -> None:
     ridge_skip_alpha = float(mcfg.get("ridge_skip_alpha", 10.0))
     init_gate_g_bias = mcfg.get("init_gate_g_bias")
     init_gate_r_bias = mcfg.get("init_gate_r_bias")
-    show_progress = bool(config["training"].get("show_progress", True))
     seeds = [int(s) for s in config.get("seeds", [42, 123, 2026])]
     primary_metric = str(config["training"].get("primary_metric", "mrr@10"))
 
@@ -229,16 +227,13 @@ def run_train_baselines(config: dict[str, Any]) -> None:
             for seed in seeds
             for bname in ("DirectResidualMLP", "LowRankMapper", "LearningToSelect", "RawCoordinateQSEA")
         ]
-        outer_pbar = tqdm(
-            baseline_jobs,
-            desc=f"[07_train_baselines | {lang}]",
-            dynamic_ncols=True,
-            disable=not show_progress,
-        )
         last_mlp_params = 0
 
-        for bname, seed in outer_pbar:
-            outer_pbar.set_postfix(model=bname, seed=seed)
+        for job_idx, (bname, seed) in enumerate(baseline_jobs, start=1):
+            print(
+                f"\n=== [07_train_baselines] ({job_idx}/{len(baseline_jobs)}) lang={lang} model={bname} seed={seed} ===",
+                flush=True,
+            )
             tcfg = _make_train_config(config, seed=seed, run_label=f"{lang}:{bname}")
 
             if bname == "DirectResidualMLP":
@@ -339,10 +334,11 @@ def run_train_baselines(config: dict[str, Any]) -> None:
                     base_dir / f"raw_coord_qsea_seed_{seed}.pt",
                 )
 
-        tqdm.write(
+        print(
             f"[07_train_baselines] Finished all baselines for '{lang}' "
             f"(GlobalShift alpha={best_alpha:.2f}, DirectResidualMLP params={last_mlp_params} "
-            f"vs Q-SEA params={qsea_param_count})."
+            f"vs Q-SEA params={qsea_param_count}).",
+            flush=True,
         )
 
 

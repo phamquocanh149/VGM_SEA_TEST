@@ -9,7 +9,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from tqdm.auto import tqdm
 
 from qsea.data.mmarco import load_split_bundle
 from qsea.data.schemas import OracleTargets
@@ -100,7 +99,6 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
     init_gate_g_bias = mcfg.get("init_gate_g_bias")
     init_gate_r_bias = mcfg.get("init_gate_r_bias")
     gate_r_confidence_features = bool(mcfg.get("gate_r_confidence_features", False))
-    show_progress = bool(config["training"].get("show_progress", True))
     seeds = [int(s) for s in config.get("seeds", [42, 123, 2026])]
     gate_modes = resolve_gate_modes(config, gate_mode_arg=gate_mode)
 
@@ -160,16 +158,13 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
         )
 
         jobs = [(mode, seed) for mode in gate_modes for seed in seeds]
-        outer_pbar = tqdm(
-            jobs,
-            desc=f"[06_train_qsea | {lang}]",
-            dynamic_ncols=True,
-            disable=not show_progress,
-        )
-        for mode, seed in outer_pbar:
+        for job_idx, (mode, seed) in enumerate(jobs, start=1):
             ckpt_dir = lang_dir / "checkpoints" / f"qsea_{mode}"
             ckpt_dir.mkdir(parents=True, exist_ok=True)
-            outer_pbar.set_postfix(mode=mode, seed=seed)
+            print(
+                f"\n=== [06_train_qsea] ({job_idx}/{len(jobs)}) lang={lang} mode={mode} seed={seed} ===",
+                flush=True,
+            )
 
             tcfg = _make_train_config(config, seed=seed, run_label=f"{lang}:{mode}")
             model = QSEAModule(
@@ -251,7 +246,7 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
             )
             dev_diag = result.extra.get("dev_diagnostics", {})
             if mode == "two_gate":
-                tqdm.write(
+                print(
                     f"[06_train_qsea:{mode}] '{lang}' seed={seed}: "
                     f"best_dev_{tcfg.primary_metric}={result.best_dev_metric:.4f} "
                     f"(epoch={result.best_epoch}, "
@@ -259,15 +254,17 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
                     f"theta_r={result.extra.get('tuned_gate_r_threshold', 0.0):.2f}, "
                     f"rho={dev_diag.get('mean_residual_share', 0.0):.3f}, "
                     f"corr={dev_diag.get('corr_gamma_g_gamma_r', 0.0):+.3f}, "
-                    f"params={result.model.count_trainable_parameters()})"
+                    f"params={result.model.count_trainable_parameters()})",
+                    flush=True,
                 )
             else:
-                tqdm.write(
+                print(
                     f"[06_train_qsea:{mode}] '{lang}' seed={seed}: "
                     f"best_dev_{tcfg.primary_metric}={result.best_dev_metric:.4f} "
                     f"(epoch={result.best_epoch}, "
                     f"theta={result.extra.get('tuned_gate_threshold', 0.0):.2f}, "
-                    f"params={result.model.count_trainable_parameters()})"
+                    f"params={result.model.count_trainable_parameters()})",
+                    flush=True,
                 )
 
 

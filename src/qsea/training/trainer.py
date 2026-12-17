@@ -180,6 +180,34 @@ def collate_qsea_batch(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
     }
 
 
+_BATCH_BAR_FORMAT = (
+    "{desc} {percentage:3.0f}%|{bar:12}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}] {postfix}"
+)
+
+
+def _make_batch_pbar(loader: DataLoader, desc: str, show_progress: bool) -> tqdm:
+    """Create a strictly single-line (<85 char) tqdm batch bar safe for Colab subprocesses."""
+    return tqdm(
+        loader,
+        desc=desc,
+        ncols=90,
+        dynamic_ncols=False,
+        mininterval=1.0,
+        leave=False,
+        ascii=True,
+        bar_format=_BATCH_BAR_FORMAT,
+        disable=not show_progress,
+    )
+
+
+def _log_epoch(msg: str, show_progress: bool) -> None:
+    """Always emit a 1-line per-epoch summary, decoupled from batch progress bars."""
+    if show_progress:
+        tqdm.write(msg)
+    else:
+        print(msg, flush=True)
+
+
 def _build_scheduler(
     optimizer: torch.optim.Optimizer, cfg: TrainConfig
 ) -> torch.optim.lr_scheduler.LRScheduler | None:
@@ -373,12 +401,10 @@ def train_qsea(
         running_coef = 0.0
         running_sel = 0.0
         steps = 0
-        pbar = tqdm(
+        pbar = _make_batch_pbar(
             loader,
-            desc=f"[{label} | s={cfg.seed} | P1 {epoch:02d}/{cfg.warmup_epochs:02d}]",
-            leave=False,
-            dynamic_ncols=True,
-            disable=not cfg.show_progress,
+            desc=f"P1 {epoch:02d}/{cfg.warmup_epochs:02d}",
+            show_progress=cfg.show_progress,
         )
         for batch in pbar:
             e_src = batch["e_src"].to(device)
@@ -398,11 +424,8 @@ def train_qsea(
             running_sel += float(breakdown.sel.item())
             steps += 1
             if cfg.show_progress:
-                pbar.set_postfix(
-                    loss=f"{running_loss / steps:.4f}",
-                    coef=f"{running_coef / steps:.4f}",
-                    sel=f"{running_sel / steps:.4f}",
-                )
+                pbar.set_postfix_str(f"loss={running_loss / steps:.3f}", refresh=False)
+        pbar.close()
 
         history.append(
             {
@@ -431,12 +454,10 @@ def train_qsea(
         running_sel = 0.0
         running_reg = 0.0
         steps = 0
-        pbar = tqdm(
+        pbar = _make_batch_pbar(
             loader,
-            desc=f"[{label} | s={cfg.seed} | P2 {epoch:02d}/{cfg.joint_epochs:02d}]",
-            leave=False,
-            dynamic_ncols=True,
-            disable=not cfg.show_progress,
+            desc=f"P2 {epoch:02d}/{cfg.joint_epochs:02d}",
+            show_progress=cfg.show_progress,
         )
         for batch in pbar:
             e_src = batch["e_src"].to(device)
@@ -479,13 +500,11 @@ def train_qsea(
             running_reg += float(breakdown.reg.item())
             steps += 1
             if cfg.show_progress:
-                pbar.set_postfix(
-                    loss=f"{running_loss / steps:.4f}",
-                    rank=f"{running_rank / steps:.4f}",
-                    coef=f"{running_coef / steps:.4f}",
-                    sel=f"{running_sel / steps:.4f}",
-                    reg=f"{running_reg / steps:.4f}",
+                pbar.set_postfix_str(
+                    f"loss={running_loss / steps:.3f} rk={running_rank / steps:.3f}",
+                    refresh=False,
                 )
+        pbar.close()
 
         curr_lr = float(optimizer.param_groups[0]["lr"])
         if scheduler is not None:
@@ -537,23 +556,23 @@ def train_qsea(
             epoch_record["dev_mask_f1"] = float(epoch_diag["mask_f1"])
         history.append(epoch_record)
 
-        if cfg.show_progress:
-            auroc_str = (
-                f"{float(epoch_diag['mask_auroc']):.4f}"
-                if epoch_diag["mask_auroc"] is not None
-                else "n/a"
-            )
-            dirs_val = float(epoch_diag["mean_active_dirs"] or 0.0)
-            tqdm.write(
-                f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
-                f"loss={avg_loss:.4f} rank={avg_rank:.4f} coef={avg_coef:.4f} "
-                f"sel={avg_sel:.4f} reg={avg_reg:.4f} | "
-                f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | "
-                f"gg={float(epoch_diag['gamma_g_mean'] or 0.0):.3f} "
-                f"gr={float(epoch_diag['gamma_r_mean'] or 0.0):.3f} "
-                f"rho={float(epoch_diag['mean_residual_share'] or 0.0):.3f} "
-                f"auroc={auroc_str} dirs={dirs_val:.1f} | lr={curr_lr:.2e}"
-            )
+        auroc_str = (
+            f"{float(epoch_diag['mask_auroc']):.4f}"
+            if epoch_diag["mask_auroc"] is not None
+            else "n/a"
+        )
+        dirs_val = float(epoch_diag["mean_active_dirs"] or 0.0)
+        _log_epoch(
+            f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
+            f"loss={avg_loss:.4f} rank={avg_rank:.4f} coef={avg_coef:.4f} "
+            f"sel={avg_sel:.4f} reg={avg_reg:.4f} | "
+            f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | "
+            f"gg={float(epoch_diag['gamma_g_mean'] or 0.0):.3f} "
+            f"gr={float(epoch_diag['gamma_r_mean'] or 0.0):.3f} "
+            f"rho={float(epoch_diag['mean_residual_share'] or 0.0):.3f} "
+            f"auroc={auroc_str} dirs={dirs_val:.1f} | lr={curr_lr:.2e}",
+            show_progress=cfg.show_progress,
+        )
 
         if patience_counter >= cfg.early_stopping_patience:
             break
@@ -652,12 +671,10 @@ def train_direct_residual_mlp(
         running_rank = 0.0
         running_reg = 0.0
         steps = 0
-        pbar = tqdm(
+        pbar = _make_batch_pbar(
             loader,
-            desc=f"[{label} | s={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}]",
-            leave=False,
-            dynamic_ncols=True,
-            disable=not cfg.show_progress,
+            desc=f"Ep {epoch:02d}/{cfg.joint_epochs:02d}",
+            show_progress=cfg.show_progress,
         )
         for batch in pbar:
             e_src = batch["e_src"].to(device)
@@ -692,11 +709,11 @@ def train_direct_residual_mlp(
             running_reg += float(l_reg.item())
             steps += 1
             if cfg.show_progress:
-                pbar.set_postfix(
-                    loss=f"{running_loss / steps:.4f}",
-                    rank=f"{running_rank / steps:.4f}",
-                    reg=f"{running_reg / steps:.4f}",
+                pbar.set_postfix_str(
+                    f"loss={running_loss / steps:.3f} rk={running_rank / steps:.3f}",
+                    refresh=False,
                 )
+        pbar.close()
 
         curr_lr = float(optimizer.param_groups[0]["lr"])
         if scheduler is not None:
@@ -724,12 +741,12 @@ def train_direct_residual_mlp(
                 f"dev_{cfg.primary_metric}": dev_score,
             }
         )
-        if cfg.show_progress:
-            tqdm.write(
-                f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
-                f"loss={avg_loss:.4f} rank={avg_rank:.4f} reg={avg_reg:.4f} | "
-                f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | lr={curr_lr:.2e}"
-            )
+        _log_epoch(
+            f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
+            f"loss={avg_loss:.4f} rank={avg_rank:.4f} reg={avg_reg:.4f} | "
+            f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | lr={curr_lr:.2e}",
+            show_progress=cfg.show_progress,
+        )
         if patience_counter >= cfg.early_stopping_patience:
             break
 
@@ -768,12 +785,10 @@ def train_low_rank_mapper(
         model.train()
         running_loss = 0.0
         steps = 0
-        pbar = tqdm(
+        pbar = _make_batch_pbar(
             loader,
-            desc=f"[{label} | s={cfg.seed} | P1 {epoch:02d}/{cfg.warmup_epochs:02d}]",
-            leave=False,
-            dynamic_ncols=True,
-            disable=not cfg.show_progress,
+            desc=f"P1 {epoch:02d}/{cfg.warmup_epochs:02d}",
+            show_progress=cfg.show_progress,
         )
         for batch in pbar:
             e_src = batch["e_src"].to(device)
@@ -787,7 +802,8 @@ def train_low_rank_mapper(
             running_loss += float(loss.item())
             steps += 1
             if cfg.show_progress:
-                pbar.set_postfix(coef=f"{running_loss / steps:.4f}")
+                pbar.set_postfix_str(f"loss={running_loss / steps:.3f}", refresh=False)
+        pbar.close()
         history.append({"phase": 1.0, "epoch": float(epoch), "train_loss": running_loss / max(steps, 1)})
 
     model.set_gate_heads_trainable(True)
@@ -805,12 +821,10 @@ def train_low_rank_mapper(
         running_coef = 0.0
         running_reg = 0.0
         steps = 0
-        pbar = tqdm(
+        pbar = _make_batch_pbar(
             loader,
-            desc=f"[{label} | s={cfg.seed} | P2 {epoch:02d}/{cfg.joint_epochs:02d}]",
-            leave=False,
-            dynamic_ncols=True,
-            disable=not cfg.show_progress,
+            desc=f"P2 {epoch:02d}/{cfg.joint_epochs:02d}",
+            show_progress=cfg.show_progress,
         )
         for batch in pbar:
             e_src = batch["e_src"].to(device)
@@ -862,12 +876,11 @@ def train_low_rank_mapper(
             running_reg += float(l_reg.item())
             steps += 1
             if cfg.show_progress:
-                pbar.set_postfix(
-                    loss=f"{running_loss / steps:.4f}",
-                    rank=f"{running_rank / steps:.4f}",
-                    coef=f"{running_coef / steps:.4f}",
-                    reg=f"{running_reg / steps:.4f}",
+                pbar.set_postfix_str(
+                    f"loss={running_loss / steps:.3f} rk={running_rank / steps:.3f}",
+                    refresh=False,
                 )
+        pbar.close()
 
         curr_lr = float(optimizer.param_groups[0]["lr"])
         if scheduler is not None:
@@ -897,12 +910,12 @@ def train_low_rank_mapper(
                 f"dev_{cfg.primary_metric}": dev_score,
             }
         )
-        if cfg.show_progress:
-            tqdm.write(
-                f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
-                f"loss={avg_loss:.4f} rank={avg_rank:.4f} coef={avg_coef:.4f} reg={avg_reg:.4f} | "
-                f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | lr={curr_lr:.2e}"
-            )
+        _log_epoch(
+            f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
+            f"loss={avg_loss:.4f} rank={avg_rank:.4f} coef={avg_coef:.4f} reg={avg_reg:.4f} | "
+            f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | lr={curr_lr:.2e}",
+            show_progress=cfg.show_progress,
+        )
         if patience_counter >= cfg.early_stopping_patience:
             break
 
@@ -947,12 +960,10 @@ def train_learning_to_select(
         running_rank = 0.0
         running_reg = 0.0
         steps = 0
-        pbar = tqdm(
+        pbar = _make_batch_pbar(
             loader,
-            desc=f"[{label} | s={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}]",
-            leave=False,
-            dynamic_ncols=True,
-            disable=not cfg.show_progress,
+            desc=f"Ep {epoch:02d}/{cfg.joint_epochs:02d}",
+            show_progress=cfg.show_progress,
         )
         for batch in pbar:
             e_src = batch["e_src"].to(device)
@@ -987,11 +998,11 @@ def train_learning_to_select(
             running_reg += float(l_reg.item())
             steps += 1
             if cfg.show_progress:
-                pbar.set_postfix(
-                    loss=f"{running_loss / steps:.4f}",
-                    rank=f"{running_rank / steps:.4f}",
-                    reg=f"{running_reg / steps:.4f}",
+                pbar.set_postfix_str(
+                    f"loss={running_loss / steps:.3f} rk={running_rank / steps:.3f}",
+                    refresh=False,
                 )
+        pbar.close()
 
         curr_lr = float(optimizer.param_groups[0]["lr"])
         if scheduler is not None:
@@ -1019,12 +1030,12 @@ def train_learning_to_select(
                 f"dev_{cfg.primary_metric}": dev_score,
             }
         )
-        if cfg.show_progress:
-            tqdm.write(
-                f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
-                f"loss={avg_loss:.4f} rank={avg_rank:.4f} reg={avg_reg:.4f} | "
-                f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | lr={curr_lr:.2e}"
-            )
+        _log_epoch(
+            f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
+            f"loss={avg_loss:.4f} rank={avg_rank:.4f} reg={avg_reg:.4f} | "
+            f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | lr={curr_lr:.2e}",
+            show_progress=cfg.show_progress,
+        )
         if patience_counter >= cfg.early_stopping_patience:
             break
 
