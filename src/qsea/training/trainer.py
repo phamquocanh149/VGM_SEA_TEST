@@ -66,7 +66,11 @@ class TrainConfig:
     lambda_res: float = 0.5
     lambda_shift: float = 0.15
     eta_sparsity: float = 0.1
+    sparsity_mode: str = "l1"  # "l1" | "target_density"
+    target_mask_density: float = 0.58
     lambda_margin: float = 0.0
+    lambda_regret: float = 0.0
+    regret_margin: float = 0.0
     tune_gate_threshold: bool = True
     gate_threshold_grid: tuple[float, ...] = (0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5)
     gate_g_threshold_grid: tuple[float, ...] = (0.0, 0.1, 0.2, 0.3, 0.5)
@@ -388,6 +392,10 @@ def train_qsea(
         lambda_shift=cfg.lambda_shift,
         sel_loss_mode=cfg.sel_loss_mode,
         soft_sel_temp=cfg.soft_sel_temp,
+        sparsity_mode=cfg.sparsity_mode,
+        target_mask_density=cfg.target_mask_density,
+        lambda_regret=cfg.lambda_regret,
+        regret_margin=cfg.regret_margin,
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
 
@@ -453,6 +461,7 @@ def train_qsea(
         running_coef = 0.0
         running_sel = 0.0
         running_reg = 0.0
+        running_regret = 0.0
         steps = 0
         pbar = _make_batch_pbar(
             loader,
@@ -498,6 +507,7 @@ def train_qsea(
             running_coef += float(breakdown.coef.item())
             running_sel += float(breakdown.sel.item())
             running_reg += float(breakdown.reg.item())
+            running_regret += float(breakdown.l_regret.item())
             steps += 1
             if cfg.show_progress:
                 pbar.set_postfix_str(
@@ -533,6 +543,7 @@ def train_qsea(
         avg_coef = running_coef / max(steps, 1)
         avg_sel = running_sel / max(steps, 1)
         avg_reg = running_reg / max(steps, 1)
+        avg_regret = running_regret / max(steps, 1)
 
         epoch_record: dict[str, float] = {
             "phase": 2.0,
@@ -550,6 +561,8 @@ def train_qsea(
             "dev_mean_residual_share": float(epoch_diag["mean_residual_share"] or 0.0),
             "dev_frac_gamma_r_below_0.1": float(epoch_diag["frac_gamma_r_below_0.1"] or 0.0),
         }
+        if cfg.lambda_regret > 0.0:
+            epoch_record["train_regret"] = avg_regret
         if epoch_diag["mask_auroc"] is not None:
             epoch_record["dev_mask_auroc"] = float(epoch_diag["mask_auroc"])
         if epoch_diag["mask_f1"] is not None:
@@ -562,10 +575,11 @@ def train_qsea(
             else "n/a"
         )
         dirs_val = float(epoch_diag["mean_active_dirs"] or 0.0)
+        regret_part = f" regret={avg_regret:.4f}" if cfg.lambda_regret > 0.0 else ""
         _log_epoch(
             f"[{label} | seed={cfg.seed} | ep {epoch:02d}/{cfg.joint_epochs:02d}] "
             f"loss={avg_loss:.4f} rank={avg_rank:.4f} coef={avg_coef:.4f} "
-            f"sel={avg_sel:.4f} reg={avg_reg:.4f} | "
+            f"sel={avg_sel:.4f} reg={avg_reg:.4f}{regret_part} | "
             f"dev_{cfg.primary_metric}={dev_score:.4f} (best={best_metric:.4f}) | "
             f"gg={float(epoch_diag['gamma_g_mean'] or 0.0):.3f} "
             f"gr={float(epoch_diag['gamma_r_mean'] or 0.0):.3f} "

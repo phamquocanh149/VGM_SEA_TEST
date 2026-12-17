@@ -408,3 +408,64 @@ def test_linear_skip_ridge_init_and_checkpoint_roundtrip(tmp_path) -> None:
     l_reloaded.load_state_dict(l_ckpt["state_dict"])
     l_reloaded.eval()
     torch.testing.assert_close(l_reloaded.transform(e_eval), y_lrm_orig, atol=1e-6, rtol=1e-6)
+
+
+def test_mask_temperature_sharpens_and_roundtrips_checkpoint(tmp_path) -> None:
+    torch.manual_seed(31)
+    dim, h, r = 32, 16, 8
+    v_l = torch.randn(dim) * 0.2
+    u_r, _ = torch.linalg.qr(torch.randn(dim, r))
+    e = safe_l2_norm(torch.randn(12, dim))
+
+    with pytest.raises(ValueError):
+        QSEAModule(dim=dim, hidden_dim=h, rank=r, mask_temperature=0.0)
+    with pytest.raises(ValueError):
+        QSEAModule(dim=dim, hidden_dim=h, rank=r, mask_temperature=-0.5)
+
+    m_t1 = QSEAModule(dim=dim, hidden_dim=h, rank=r, v_l=v_l, u_r=u_r, variant="two_gate", mask_temperature=1.0)
+    m_t05 = QSEAModule(dim=dim, hidden_dim=h, rank=r, v_l=v_l, u_r=u_r, variant="two_gate", mask_temperature=0.5)
+    m_t05.load_state_dict(m_t1.state_dict())
+    m_t1.eval()
+    m_t05.eval()
+
+    # Exact legacy param counts unaffected by mask_temperature
+    assert m_t05.count_trainable_parameters() == m_t1.count_trainable_parameters()
+
+    out_1 = m_t1.forward(e)
+    out_05 = m_t05.forward(e)
+    torch.testing.assert_close(out_05.m_logits, out_1.m_logits, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(out_05.m, torch.sigmoid(out_05.m_logits / 0.5), atol=1e-6, rtol=1e-6)
+
+    # Temperature 0.5 strictly sharpens non-zero mask logits away from 0.5
+    nonzero = out_1.m_logits.abs() > 1e-4
+    assert nonzero.any()
+    assert ((out_05.m[nonzero] - 0.5).abs() > (out_1.m[nonzero] - 0.5).abs()).all()
+
+    # Checkpoint save/reload round-trip reproduces exact outputs
+    ckpt_path = tmp_path / "qsea_v3_temp.pt"
+    torch.save(
+        {
+            "state_dict": m_t05.state_dict(),
+            "dim": dim,
+            "hidden_dim": h,
+            "rank": r,
+            "variant": "two_gate",
+            "mask_temperature": m_t05.mask_temperature,
+        },
+        ckpt_path,
+    )
+    payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    reloaded = QSEAModule(
+        dim=payload["dim"],
+        hidden_dim=payload["hidden_dim"],
+        rank=payload["rank"],
+        v_l=v_l,
+        u_r=u_r,
+        variant=payload["variant"],
+        mask_temperature=float(payload.get("mask_temperature", 1.0)),
+    )
+    reloaded.load_state_dict(payload["state_dict"])
+    reloaded.eval()
+    out_reloaded = reloaded.forward(e)
+    torch.testing.assert_close(out_reloaded.m, out_05.m, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(out_reloaded.e_aligned, out_05.e_aligned, atol=1e-6, rtol=1e-6)

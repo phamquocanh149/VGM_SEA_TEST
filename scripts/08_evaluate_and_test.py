@@ -64,6 +64,7 @@ def _load_qsea(ckpt_path: Path, space: AlignmentSpace) -> QSEAModule:
         init_gate_r_bias=payload.get("init_gate_r_bias"),
         gate_r_confidence_features=bool(payload.get("gate_r_confidence_features", False)),
         use_linear_skip=bool(payload.get("use_linear_skip", False)),
+        mask_temperature=float(payload.get("mask_temperature", 1.0)),
     )
     model.load_state_dict(payload["state_dict"])
     model.eval()
@@ -414,6 +415,7 @@ def run_evaluation(config: dict[str, Any], gate_mode: str | None = None) -> dict
                     init_gate_r_bias=raw_ckpt.get("init_gate_r_bias"),
                     gate_r_confidence_features=bool(raw_ckpt.get("gate_r_confidence_features", False)),
                     use_linear_skip=bool(raw_ckpt.get("use_linear_skip", False)),
+                    mask_temperature=float(raw_ckpt.get("mask_temperature", 1.0)),
                 )
                 raw_m.load_state_dict(raw_ckpt["state_dict"])
                 seed_models["RawCoordinateQSEA"] = raw_m

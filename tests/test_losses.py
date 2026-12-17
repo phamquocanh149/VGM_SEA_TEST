@@ -208,3 +208,202 @@ def test_gain_weighted_and_soft_selection_bce_losses() -> None:
         logits_wrong_low, m_star, gains=torch.tensor([[0.05, -0.05]]), mode="soft_bce", soft_sel_temp=0.01
     )
     assert torch.isfinite(soft_loss) and float(soft_loss.item()) > 0.0
+
+
+def test_infonce_reduction_none_matches_mean() -> None:
+    torch.manual_seed(12)
+    bsz, dim = 6, 16
+    e = safe_l2_norm(torch.randn(bsz, dim))
+    pos = safe_l2_norm(torch.randn(bsz, 2, dim))
+    neg = safe_l2_norm(torch.randn(bsz, 5, dim))
+    pos_mask = torch.tensor(
+        [[1.0, 1.0], [1.0, 0.0], [1.0, 1.0], [1.0, 0.0], [1.0, 1.0], [1.0, 0.0]]
+    )
+    pos_doc_indices = torch.tensor(
+        [[0, 1], [2, -1], [3, 4], [5, -1], [6, 7], [8, -1]], dtype=torch.long
+    )
+
+    for use_ib in (False, True):
+        per_q = multi_positive_infonce_loss(
+            e,
+            pos,
+            neg,
+            pos_mask=pos_mask,
+            temperature=0.05,
+            use_in_batch_negatives=use_ib,
+            pos_doc_indices=pos_doc_indices,
+            reduction="none",
+        )
+        mean_l = multi_positive_infonce_loss(
+            e,
+            pos,
+            neg,
+            pos_mask=pos_mask,
+            temperature=0.05,
+            use_in_batch_negatives=use_ib,
+            pos_doc_indices=pos_doc_indices,
+            reduction="mean",
+        )
+        assert per_q.shape == (bsz,)
+        assert torch.isfinite(per_q).all()
+        assert float(per_q.mean().item()) == pytest.approx(float(mean_l.item()), rel=1e-6, abs=1e-6)
+
+
+def test_asymmetric_ranking_regret_behavior_and_zero_anchor_grad_on_gamma_g() -> None:
+    from qsea.models.qsea import QSEAOutput
+
+    # Construct 1 query with known positive [1,0,0] and negative [0,1,0]
+    e_orig = torch.tensor([[0.6, 0.8, 0.0]], dtype=torch.float32)
+    v_l = torch.tensor([0.4, -0.4, 0.0], dtype=torch.float32)
+    pos = torch.tensor([[[1.0, 0.0, 0.0]]], dtype=torch.float32)
+    neg = torch.tensor([[[0.0, 1.0, 0.0]]], dtype=torch.float32)
+    z_en = pos[:, 0, :]
+    a_star = torch.zeros(1, 2)
+    m_star = torch.ones(1, 2)
+    b_vec = pos[:, 0, :] - neg[:, 0, :]
+
+    gamma_g = torch.tensor([[1.0]], dtype=torch.float32)
+    e_safe = safe_l2_norm(e_orig + gamma_g * v_l.unsqueeze(0))
+
+    loss_fn = QSEALoss(
+        temperature=0.2,
+        lambda_en=0.0,
+        lambda_coef=0.0,
+        lambda_sel=0.0,
+        lambda_reg=0.0,
+        lambda_regret=2.0,
+        regret_margin=0.02,
+    )
+
+    # Case 1: e_aligned is BETTER than e_safe (points directly at positive [1,0,0]) -> l_rank_full + margin <= l_rank_safe -> regret == 0
+    out_better = QSEAOutput(
+        e_aligned=torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32),
+        a=a_star,
+        m_logits=torch.zeros(1, 2),
+        m=torch.full((1, 2), 0.5),
+        gamma=gamma_g,
+        gamma_global=gamma_g,
+        gamma_residual=gamma_g,
+        residual_vec=torch.zeros(1, 3),
+        anchor_vec=e_safe.detach(),
+    )
+    bd_better = loss_fn.compute_joint(out_better, e_orig, z_en, pos, neg, a_star, m_star, b_vec, v_l=v_l)
+    assert "l_regret" in bd_better
+    assert float(bd_better["l_regret"].item()) == pytest.approx(0.0, abs=1e-7)
+
+    # Case 2: residual DEGRADES ranking (points toward negative [0,1,0]) -> regret > 0
+    out_worse = QSEAOutput(
+        e_aligned=torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float32),
+        a=a_star,
+        m_logits=torch.zeros(1, 2),
+        m=torch.full((1, 2), 0.5),
+        gamma=gamma_g,
+        gamma_global=gamma_g,
+        gamma_residual=gamma_g,
+        residual_vec=torch.zeros(1, 3),
+        anchor_vec=e_safe.detach(),
+    )
+    bd_worse = loss_fn.compute_joint(out_worse, e_orig, z_en, pos, neg, a_star, m_star, b_vec, v_l=v_l)
+    assert float(bd_worse["l_regret"].item()) > 0.0
+    assert float(bd_worse.total.item()) == pytest.approx(
+        float((bd_worse.rank + 2.0 * bd_worse["l_regret"]).item()), abs=1e-6
+    )
+
+    # Case 3: Zero gradient on gamma_g via the anchor branch
+    # Build a two-gate QSEAModule and check (a) anchor_vec is strictly detached,
+    # and (b) when e_aligned is independent of gamma_g (e.g. detached) while gamma_global requires_grad,
+    # backpropagating l_regret produces ZERO gradient on gate_global_head.
+    torch.manual_seed(5)
+    model = QSEAModule(dim=8, hidden_dim=16, rank=4, v_l=torch.randn(8) * 0.2, variant="two_gate")
+    e_batch = safe_l2_norm(torch.randn(4, 8))
+    out_m = model.forward(e_batch)
+    assert out_m.anchor_vec is not None and (not out_m.anchor_vec.requires_grad)
+
+    # Even if anchor_vec is omitted so QSEALoss builds e_safe from output.gamma_global, gamma_global is detached
+    e_bad = torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float32, requires_grad=True)
+    gamma_g_live = torch.tensor([[0.8]], dtype=torch.float32, requires_grad=True)
+    out_anchor_only = QSEAOutput(
+        e_aligned=e_bad,
+        a=a_star,
+        m_logits=torch.zeros(1, 2),
+        m=torch.full((1, 2), 0.5),
+        gamma=gamma_g_live,
+        gamma_global=gamma_g_live,
+        gamma_residual=gamma_g_live,
+        residual_vec=torch.zeros(1, 3),
+        anchor_vec=None,
+    )
+    bd_anchor = loss_fn.compute_joint(
+        out_anchor_only, e_orig, z_en, pos, neg, a_star, m_star, b_vec, v_l=v_l
+    )
+    bd_anchor["l_regret"].backward()
+    assert gamma_g_live.grad is None
+    assert e_bad.grad is not None and e_bad.grad.abs().sum().item() > 0.0
+
+
+def test_target_density_sparsity_zero_at_target_and_symmetric() -> None:
+    e_orig = safe_l2_norm(torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32))
+    v_l = torch.tensor([0.2, 0.1, 0.0], dtype=torch.float32)
+    e_at_mean = safe_l2_norm(e_orig + v_l.unsqueeze(0))
+    zero_res = torch.zeros_like(e_orig)
+    target = 0.58
+    delta = 0.20
+
+    m_exact = torch.full((2, 10), target, dtype=torch.float32)
+    m_above = torch.full((2, 10), target + delta, dtype=torch.float32)
+    m_below = torch.full((2, 10), target - delta, dtype=torch.float32)
+
+    # Residual-focused regularization with target_density
+    l_exact = residual_focused_regularization_loss(
+        e_at_mean,
+        e_orig,
+        v_l,
+        zero_res,
+        m=m_exact,
+        lambda_res=0.5,
+        lambda_shift=0.15,
+        eta_sparsity=4.0,
+        sparsity_mode="target_density",
+        target_mask_density=target,
+    )
+    l_above = residual_focused_regularization_loss(
+        e_at_mean,
+        e_orig,
+        v_l,
+        zero_res,
+        m=m_above,
+        lambda_res=0.5,
+        lambda_shift=0.15,
+        eta_sparsity=4.0,
+        sparsity_mode="target_density",
+        target_mask_density=target,
+    )
+    l_below = residual_focused_regularization_loss(
+        e_at_mean,
+        e_orig,
+        v_l,
+        zero_res,
+        m=m_below,
+        lambda_res=0.5,
+        lambda_shift=0.15,
+        eta_sparsity=4.0,
+        sparsity_mode="target_density",
+        target_mask_density=target,
+    )
+    assert float(l_exact.item()) == pytest.approx(0.0, abs=1e-7)
+    assert float(l_above.item()) == pytest.approx(4.0 * delta**2, abs=1e-6)
+    assert float(l_below.item()) == pytest.approx(float(l_above.item()), abs=1e-6)
+
+    # Origin regularization with target_density when e_aligned == e_orig
+    l_orig_exact = regularization_loss(
+        e_orig, e_orig, m=m_exact, eta=4.0, sparsity_mode="target_density", target_mask_density=target
+    )
+    l_orig_above = regularization_loss(
+        e_orig, e_orig, m=m_above, eta=4.0, sparsity_mode="target_density", target_mask_density=target
+    )
+    l_orig_below = regularization_loss(
+        e_orig, e_orig, m=m_below, eta=4.0, sparsity_mode="target_density", target_mask_density=target
+    )
+    assert float(l_orig_exact.item()) == pytest.approx(0.0, abs=1e-7)
+    assert float(l_orig_above.item()) == pytest.approx(4.0 * delta**2, abs=1e-6)
+    assert float(l_orig_below.item()) == pytest.approx(float(l_orig_above.item()), abs=1e-6)

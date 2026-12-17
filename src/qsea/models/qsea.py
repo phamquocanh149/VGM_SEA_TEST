@@ -29,6 +29,7 @@ class QSEAOutput:
     gamma_global: torch.Tensor  # (B, 1) global shift gate gamma_g (equals gamma for single/no gate)
     gamma_residual: torch.Tensor  # (B, 1) residual gate gamma_r (equals gamma for single/no gate)
     residual_vec: torch.Tensor | None = None  # (B, D) gated residual shift gamma_r * U_r (m * a)
+    anchor_vec: torch.Tensor | None = None  # (B, D) detached safe anchor norm(e_i + gamma_g.detach() * v_L)
 
     @property
     def e_prime(self) -> torch.Tensor:
@@ -84,10 +85,13 @@ class QSEAModule(BaseQueryAligner):
         init_gate_r_bias: float | None = None,
         gate_r_confidence_features: bool = False,
         use_linear_skip: bool = False,
+        mask_temperature: float = 1.0,
     ) -> None:
         super().__init__()
         if variant not in ("single_gate", "two_gate", "no_gate"):
             raise ValueError(f"Unsupported variant '{variant}'.")
+        if float(mask_temperature) <= 0.0:
+            raise ValueError(f"mask_temperature must be > 0.0, got {mask_temperature}")
 
         self.dim = int(dim)
         self.hidden_dim = int(hidden_dim)
@@ -98,6 +102,7 @@ class QSEAModule(BaseQueryAligner):
         self.init_gate_r_bias = None if init_gate_r_bias is None else float(init_gate_r_bias)
         self.gate_r_confidence_features = bool(gate_r_confidence_features)
         self.use_linear_skip = bool(use_linear_skip)
+        self.mask_temperature = float(mask_temperature)
         self.gate_threshold = float(gate_threshold)
         self.gate_g_threshold = (
             float(gate_threshold) if gate_g_threshold is None else float(gate_g_threshold)
@@ -250,7 +255,7 @@ class QSEAModule(BaseQueryAligner):
         if self.linear_skip is not None:
             a = a + self.linear_skip(e_unit)
         m_logits = self.mask_head(h)  # (B, r)
-        m = torch.sigmoid(m_logits) if override_mask is None else override_mask
+        m = torch.sigmoid(m_logits / self.mask_temperature) if override_mask is None else override_mask
 
         # Residual reconstruction: U_r (m_i * a_i) -> (B, r) @ (r, D) = (B, D)
         gated_coef = m * a
@@ -305,6 +310,7 @@ class QSEAModule(BaseQueryAligner):
             delta = v_l_row + residual_vec
 
         e_aligned = safe_l2_norm(e_unit + delta, eps=EPS)
+        anchor_vec = safe_l2_norm(e_unit.detach() + gamma_global.detach() * v_l_row, eps=EPS)
         return QSEAOutput(
             e_aligned=e_aligned,
             a=a,
@@ -314,6 +320,7 @@ class QSEAModule(BaseQueryAligner):
             gamma_global=gamma_global,
             gamma_residual=gamma_residual,
             residual_vec=residual_vec,
+            anchor_vec=anchor_vec,
         )
 
     def transform(self, e: torch.Tensor) -> torch.Tensor:

@@ -23,6 +23,29 @@ class LossBreakdown:
     sel: torch.Tensor
     reg: torch.Tensor
     margin: torch.Tensor
+    regret: torch.Tensor | None = None
+
+    @property
+    def l_regret(self) -> torch.Tensor:
+        return self.regret if self.regret is not None else torch.zeros_like(self.total)
+
+    def to_dict(self) -> dict[str, torch.Tensor]:
+        return {
+            "total": self.total,
+            "l_rank": self.rank,
+            "l_en": self.en,
+            "l_coef": self.coef,
+            "l_sel": self.sel,
+            "l_reg": self.reg,
+            "l_margin": self.margin,
+            "l_regret": self.l_regret,
+        }
+
+    def __getitem__(self, key: str) -> torch.Tensor:
+        return self.to_dict()[key]
+
+    def __contains__(self, key: str) -> bool:
+        return key in self.to_dict()
 
 
 def multi_positive_infonce_loss(
@@ -34,6 +57,7 @@ def multi_positive_infonce_loss(
     temperature: float = 0.05,
     use_in_batch_negatives: bool = False,
     pos_doc_indices: torch.Tensor | None = None,
+    reduction: str = "mean",
 ) -> torch.Tensor:
     """Multi-positive InfoNCE ranking loss excluding all other positives from each denominator.
 
@@ -53,9 +77,12 @@ def multi_positive_infonce_loss(
         pos_mask:        (B, P) bool/float mask (1 for valid positives, 0 for padding)
         neg_mask:        (B, H) bool/float mask (1 for valid negatives, 0 for padding)
         pos_doc_indices: (B, P) long tensor of corpus doc indices (-1 for padding)
+        reduction:       "mean" (scalar) or "none" (1-D tensor of shape (B,))
     """
     if temperature <= 0.0:
         raise ValueError(f"temperature must be positive, got {temperature}")
+    if reduction not in ("mean", "none"):
+        raise ValueError(f"Unsupported reduction '{reduction}'. Expected 'mean' or 'none'.")
 
     bsz, n_pos, dim = pos_embs.shape
 
@@ -115,6 +142,8 @@ def multi_positive_infonce_loss(
     else:
         per_query_loss = per_pos_loss.mean(dim=1)
 
+    if reduction == "none":
+        return per_query_loss
     return per_query_loss.mean()
 
 
@@ -158,11 +187,23 @@ def regularization_loss(
     e_orig: torch.Tensor,
     m: torch.Tensor | None = None,
     eta: float = 0.1,
+    sparsity_mode: str = "l1",
+    target_mask_density: float = 0.58,
 ) -> torch.Tensor:
-    """Origin Regularization Loss: ||e_i' - e_i||_2^2 + (eta / r) ||m_i||_1."""
+    """Origin Regularization Loss: ||e_i' - e_i||_2^2 + eta * sparsity(m_i).
+
+    sparsity_mode:
+      - "l1": (eta / r) ||m_i||_1  (default)
+      - "target_density": eta * (mean(m_i) - target_mask_density)^2
+    """
+    if sparsity_mode not in ("l1", "target_density"):
+        raise ValueError(f"Unsupported sparsity_mode '{sparsity_mode}'. Expected 'l1' or 'target_density'.")
     shift_sq = torch.sum((e_aligned - e_orig) ** 2, dim=-1)  # (B,)
     if m is not None:
-        sparsity = eta * torch.mean(torch.abs(m), dim=-1)  # (eta / r) * ||m_i||_1
+        if sparsity_mode == "target_density":
+            sparsity = float(eta) * ((m.mean(dim=-1) - float(target_mask_density)) ** 2)
+        else:
+            sparsity = float(eta) * torch.mean(torch.abs(m), dim=-1)  # (eta / r) * ||m_i||_1
         return (shift_sq + sparsity).mean()
     return shift_sq.mean()
 
@@ -176,20 +217,31 @@ def residual_focused_regularization_loss(
     lambda_res: float = 0.5,
     lambda_shift: float = 0.15,
     eta_sparsity: float = 0.03,
+    sparsity_mode: str = "l1",
+    target_mask_density: float = 0.58,
 ) -> torch.Tensor:
     """Residual-focused regularization avoiding over-penalizing the safe mean shift v_L.
 
     Computes:
         lambda_res * mean(||gamma_r * U_r(m * a)||_2^2)
       + lambda_shift * mean(||e_aligned - norm(e_orig + v_L)||_2^2)
-      + eta_sparsity * mean(m)   (omitted when m is None)
+      + eta_sparsity * l_sparsity   (omitted when m is None)
+
+    Where l_sparsity is:
+      - "l1": mean(|m|)
+      - "target_density": mean((mean_r(m_i) - target_mask_density)^2)
     """
+    if sparsity_mode not in ("l1", "target_density"):
+        raise ValueError(f"Unsupported sparsity_mode '{sparsity_mode}'. Expected 'l1' or 'target_density'.")
     l_res = torch.sum(residual_vec**2, dim=-1).mean()
     mean_shifted = safe_l2_norm(safe_l2_norm(e_orig, eps=EPS) + v_l.unsqueeze(0), eps=EPS)
     l_shift = torch.sum((e_aligned - mean_shifted) ** 2, dim=-1).mean()
     total = float(lambda_res) * l_res + float(lambda_shift) * l_shift
     if m is not None:
-        l_sparsity = torch.mean(torch.abs(m))
+        if sparsity_mode == "target_density":
+            l_sparsity = ((m.mean(dim=-1) - float(target_mask_density)) ** 2).mean()
+        else:
+            l_sparsity = torch.mean(torch.abs(m))
         total = total + float(eta_sparsity) * l_sparsity
     return total
 
@@ -233,12 +285,18 @@ class QSEALoss(nn.Module):
         lambda_shift: float = 0.15,
         sel_loss_mode: str = "bce",
         soft_sel_temp: float = 0.01,
+        sparsity_mode: str = "l1",
+        target_mask_density: float = 0.58,
+        lambda_regret: float = 0.0,
+        regret_margin: float = 0.0,
     ) -> None:
         super().__init__()
         if reg_mode not in ("origin", "residual_focused"):
             raise ValueError(f"Unsupported reg_mode '{reg_mode}'.")
         if sel_loss_mode not in ("bce", "gain_weighted_bce", "soft_bce"):
             raise ValueError(f"Unsupported sel_loss_mode '{sel_loss_mode}'.")
+        if sparsity_mode not in ("l1", "target_density"):
+            raise ValueError(f"Unsupported sparsity_mode '{sparsity_mode}'.")
         self.temperature = float(temperature)
         self.lambda_en = float(lambda_en)
         self.lambda_coef = float(lambda_coef)
@@ -252,6 +310,10 @@ class QSEALoss(nn.Module):
         self.lambda_shift = float(lambda_shift)
         self.sel_loss_mode = sel_loss_mode
         self.soft_sel_temp = float(soft_sel_temp)
+        self.sparsity_mode = sparsity_mode
+        self.target_mask_density = float(target_mask_density)
+        self.lambda_regret = float(lambda_regret)
+        self.regret_margin = float(regret_margin)
 
     def compute_warmup(
         self,
@@ -287,6 +349,7 @@ class QSEALoss(nn.Module):
             sel=l_sel,
             reg=zero,
             margin=zero,
+            regret=zero,
         )
 
     def compute_joint(
@@ -305,17 +368,59 @@ class QSEALoss(nn.Module):
         gains: torch.Tensor | None = None,
         v_l: torch.Tensor | None = None,
     ) -> LossBreakdown:
-        """Phase 2 joint loss: L_rank + l1*L_EN + l2*L_coef + l3*L_sel + reg_term + l5*L_margin."""
-        l_rank = multi_positive_infonce_loss(
-            output.e_aligned,
-            pos_embs=pos_embs,
-            neg_embs=neg_embs,
-            pos_mask=pos_mask,
-            neg_mask=neg_mask,
-            temperature=self.temperature,
-            use_in_batch_negatives=self.use_in_batch_negatives,
-            pos_doc_indices=pos_doc_indices,
-        )
+        """Phase 2 joint loss: L_rank + l1*L_EN + l2*L_coef + l3*L_sel + reg_term + l5*L_margin + l_regret."""
+        if self.lambda_regret > 0.0:
+            l_rank_vec = multi_positive_infonce_loss(
+                output.e_aligned,
+                pos_embs=pos_embs,
+                neg_embs=neg_embs,
+                pos_mask=pos_mask,
+                neg_mask=neg_mask,
+                temperature=self.temperature,
+                use_in_batch_negatives=self.use_in_batch_negatives,
+                pos_doc_indices=pos_doc_indices,
+                reduction="none",
+            )
+            l_rank = l_rank_vec.mean()
+            if output.anchor_vec is not None:
+                e_safe = output.anchor_vec.detach()
+            elif v_l is not None:
+                e_safe = safe_l2_norm(
+                    safe_l2_norm(e_orig.detach(), eps=EPS)
+                    + output.gamma_global.detach() * v_l.detach().unsqueeze(0),
+                    eps=EPS,
+                )
+            else:
+                raise ValueError(
+                    "lambda_regret > 0 requires output.anchor_vec or v_l to construct the safe anchor."
+                )
+            with torch.no_grad():
+                l_rank_safe = multi_positive_infonce_loss(
+                    e_safe,
+                    pos_embs=pos_embs,
+                    neg_embs=neg_embs,
+                    pos_mask=pos_mask,
+                    neg_mask=neg_mask,
+                    temperature=self.temperature,
+                    use_in_batch_negatives=self.use_in_batch_negatives,
+                    pos_doc_indices=pos_doc_indices,
+                    reduction="none",
+                )
+            l_regret = F.relu(l_rank_vec - l_rank_safe + self.regret_margin).mean()
+        else:
+            l_rank = multi_positive_infonce_loss(
+                output.e_aligned,
+                pos_embs=pos_embs,
+                neg_embs=neg_embs,
+                pos_mask=pos_mask,
+                neg_mask=neg_mask,
+                temperature=self.temperature,
+                use_in_batch_negatives=self.use_in_batch_negatives,
+                pos_doc_indices=pos_doc_indices,
+                reduction="mean",
+            )
+            l_regret = torch.zeros_like(l_rank)
+
         l_en = soft_english_reference_loss(output.e_aligned, z_en)
         l_coef = coefficient_mse_loss(output.a, a_star)
         l_sel = selection_bce_loss(
@@ -339,6 +444,8 @@ class QSEALoss(nn.Module):
                 lambda_res=self.lambda_res,
                 lambda_shift=self.lambda_shift,
                 eta_sparsity=self.eta_sparsity,
+                sparsity_mode=self.sparsity_mode,
+                target_mask_density=self.target_mask_density,
             )
             reg_term = l_reg
         else:
@@ -347,6 +454,8 @@ class QSEALoss(nn.Module):
                 e_orig=e_orig,
                 m=output.m,
                 eta=self.eta_sparsity,
+                sparsity_mode=self.sparsity_mode,
+                target_mask_density=self.target_mask_density,
             )
             reg_term = self.lambda_reg * l_reg
 
@@ -359,6 +468,7 @@ class QSEALoss(nn.Module):
             + self.lambda_sel * l_sel
             + reg_term
             + self.lambda_margin * l_margin
+            + self.lambda_regret * l_regret
         )
         return LossBreakdown(
             total=total,
@@ -368,4 +478,5 @@ class QSEALoss(nn.Module):
             sel=l_sel,
             reg=l_reg,
             margin=l_margin,
+            regret=l_regret,
         )

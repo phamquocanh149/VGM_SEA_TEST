@@ -266,6 +266,129 @@ def test_gpu_config_and_gitignore_rules() -> None:
     assert v2_cfg["training"]["lr_scheduler"] == "cosine"
     assert v2_cfg["training"]["show_progress"] is True
 
+    v3_cfg = load_config(repo_root / "configs" / "mmarco_e5_full_colab_l4_v3_r128.yaml")
+    assert v3_cfg["output_dir"] == v2_cfg["output_dir"]
+    assert v3_cfg["encoding"]["corpus_cache_dir"] == v2_cfg["encoding"]["corpus_cache_dir"]
+    assert v3_cfg["stage_a"]["rank"] == 128
+    assert v3_cfg["stage_a"]["rank_sweep"] == [8, 16, 32, 64, 128]
+    assert v3_cfg["model"]["mask_temperature"] == pytest.approx(0.5)
+    assert v3_cfg["model"]["tune_gate_threshold"] is False
+    assert v3_cfg["loss"]["lambda_en"] == pytest.approx(0.3)
+    assert v3_cfg["loss"]["lambda_coef"] == pytest.approx(96.0)
+    assert v3_cfg["loss"]["sparsity_mode"] == "target_density"
+    assert v3_cfg["loss"]["target_mask_density"] == pytest.approx(0.58)
+    assert v3_cfg["loss"]["eta_sparsity"] == pytest.approx(4.0)
+    assert v3_cfg["loss"]["lambda_regret"] == pytest.approx(2.0)
+    assert v3_cfg["loss"]["regret_margin"] == pytest.approx(0.02)
+    assert v3_cfg["training"]["show_progress"] is False
+
+
+def test_v3_r128_direction_b_end_to_end_mini_run(tmp_path: Path) -> None:
+    from qsea.utils.io import load_config
+
+    repo_root = Path(__file__).resolve().parents[1]
+    v3_cfg = load_config(repo_root / "configs" / "mmarco_e5_full_colab_l4_v3_r128.yaml")
+
+    syn = generate_synthetic_clir_dataset(
+        lang="syn_v3",
+        dim=24,
+        n_train=64,
+        n_dev=24,
+        n_test=24,
+        n_corpus=120,
+        true_rank=8,
+        seed=23,
+    )
+    bundle = syn.split_bundle
+    doc_to_idx = {d: i for i, d in enumerate(syn.corpus_ids)}
+    index = FaissIndex.from_embeddings(syn.corpus_embeddings, doc_ids=syn.corpus_ids)
+    hn_train = mine_hard_negatives(
+        bundle.train_ids, syn.src_query_embeddings["train"], index, bundle.qrels, num_negatives=6, min_rank=2
+    )
+    space = fit_alignment_space(
+        syn.src_query_embeddings["train"],
+        syn.en_query_embeddings["train"],
+        rank=8,
+        lang="syn_v3",
+        backbone="synthetic-encoder",
+        query_ids=bundle.train_ids,
+    )
+    oracle_tr = build_oracle_targets(
+        "train",
+        bundle.train_ids,
+        syn.src_query_embeddings["train"],
+        syn.en_query_embeddings["train"],
+        bundle.qrels,
+        hn_train.query_to_negatives,
+        doc_to_idx,
+        syn.corpus_embeddings,
+        space,
+    )
+    ds = QSEATrainingDataset(
+        bundle.train_ids,
+        syn.src_query_embeddings["train"],
+        syn.en_query_embeddings["train"],
+        bundle.qrels,
+        hn_train.query_to_negatives,
+        doc_to_idx,
+        syn.corpus_embeddings,
+        oracle_tr,
+    )
+
+    mcfg = v3_cfg["model"]
+    lcfg = v3_cfg["loss"]
+    for variant in ("single_gate", "two_gate"):
+        model = QSEAModule(
+            dim=24,
+            hidden_dim=24,
+            rank=8,
+            v_l=space.v_l,
+            u_r=space.u_r,
+            variant=variant,
+            dropout=float(mcfg["dropout"]),
+            init_gate_g_bias=float(mcfg["init_gate_g_bias"]),
+            init_gate_r_bias=float(mcfg["init_gate_r_bias"]) if variant == "two_gate" else None,
+            gate_r_confidence_features=(bool(mcfg["gate_r_confidence_features"]) and variant == "two_gate"),
+            use_linear_skip=bool(mcfg["use_linear_skip"]),
+            mask_temperature=float(mcfg["mask_temperature"]),
+        )
+        model.init_linear_skip_from_ridge(
+            syn.src_query_embeddings["train"], oracle_tr.a_star, alpha=float(mcfg["ridge_skip_alpha"])
+        )
+        tcfg = TrainConfig(
+            lr=1e-3,
+            min_lr=1e-5,
+            lr_scheduler="cosine",
+            grad_clip_norm=1.0,
+            batch_size=32,
+            warmup_epochs=1,
+            joint_epochs=2,
+            use_in_batch_negatives=bool(lcfg["use_in_batch_negatives"]),
+            temperature=float(lcfg["temperature"]),
+            lambda_en=float(lcfg["lambda_en"]),
+            lambda_coef=float(lcfg["lambda_coef"]),
+            lambda_sel=float(lcfg["lambda_sel"]),
+            sel_loss_mode=str(lcfg["sel_loss_mode"]),
+            reg_mode=str(lcfg["reg_mode"]),
+            lambda_res=float(lcfg["lambda_res"]),
+            lambda_shift=float(lcfg["lambda_shift"]),
+            sparsity_mode=str(lcfg["sparsity_mode"]),
+            target_mask_density=float(lcfg["target_mask_density"]),
+            eta_sparsity=float(lcfg["eta_sparsity"]),
+            lambda_regret=float(lcfg["lambda_regret"]),
+            regret_margin=float(lcfg["regret_margin"]),
+            tune_gate_threshold=bool(mcfg["tune_gate_threshold"]),
+            show_progress=bool(v3_cfg["training"]["show_progress"]),
+            seed=42,
+        )
+        res = train_qsea(
+            model, ds, bundle.dev_ids, syn.src_query_embeddings["dev"], index, bundle.qrels, tcfg
+        )
+        assert res.best_dev_metric >= 0.0
+        p2_records = [h for h in res.history if h.get("phase") == 2.0]
+        assert len(p2_records) == 2
+        assert all("train_regret" in r and np.isfinite(r["train_regret"]) for r in p2_records)
+
 
 def test_v2_training_upgrades_and_tqdm_progress_modes(tmp_path: Path) -> None:
     from qsea.models.baselines import LowRankMapper

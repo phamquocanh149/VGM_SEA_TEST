@@ -353,6 +353,7 @@ class RawCoordinateQSEA(QSEAModule):
         init_gate_r_bias: float | None = None,
         gate_r_confidence_features: bool = False,
         use_linear_skip: bool = False,
+        mask_temperature: float = 1.0,
     ) -> None:
         super().__init__(
             dim=dim,
@@ -367,6 +368,7 @@ class RawCoordinateQSEA(QSEAModule):
             init_gate_r_bias=init_gate_r_bias,
             gate_r_confidence_features=gate_r_confidence_features,
             use_linear_skip=use_linear_skip,
+            mask_temperature=mask_temperature,
         )
 
 

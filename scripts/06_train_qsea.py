@@ -75,7 +75,11 @@ def _make_train_config(config: dict[str, Any], seed: int, run_label: str = "") -
         lambda_res=float(lcfg.get("lambda_res", 0.5)),
         lambda_shift=float(lcfg.get("lambda_shift", 0.15)),
         eta_sparsity=float(lcfg.get("eta_sparsity", 0.1)),
+        sparsity_mode=str(lcfg.get("sparsity_mode", "l1")),
+        target_mask_density=float(lcfg.get("target_mask_density", 0.58)),
         lambda_margin=float(lcfg.get("lambda_margin", 0.0)),
+        lambda_regret=float(lcfg.get("lambda_regret", 0.0)),
+        regret_margin=float(lcfg.get("regret_margin", 0.0)),
         tune_gate_threshold=bool(mcfg.get("tune_gate_threshold", True)),
         gate_threshold_grid=grid_single,
         gate_g_threshold_grid=grid_g,
@@ -99,6 +103,7 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
     init_gate_g_bias = mcfg.get("init_gate_g_bias")
     init_gate_r_bias = mcfg.get("init_gate_r_bias")
     gate_r_confidence_features = bool(mcfg.get("gate_r_confidence_features", False))
+    mask_temperature = float(mcfg.get("mask_temperature", 1.0))
     seeds = [int(s) for s in config.get("seeds", [42, 123, 2026])]
     gate_modes = resolve_gate_modes(config, gate_mode_arg=gate_mode)
 
@@ -186,6 +191,7 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
                 init_gate_r_bias=init_gate_r_bias if mode == "two_gate" else None,
                 gate_r_confidence_features=(gate_r_confidence_features and mode == "two_gate"),
                 use_linear_skip=use_linear_skip,
+                mask_temperature=mask_temperature,
             )
             if use_linear_skip and init_linear_skip_ridge:
                 model.init_linear_skip_from_ridge(
@@ -220,6 +226,7 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
                     "init_gate_r_bias": init_gate_r_bias if mode == "two_gate" else None,
                     "gate_r_confidence_features": (gate_r_confidence_features and mode == "two_gate"),
                     "use_linear_skip": use_linear_skip,
+                    "mask_temperature": mask_temperature,
                     "trainable_params": result.model.count_trainable_parameters(),
                     "best_dev_metric": result.best_dev_metric,
                     "best_epoch": result.best_epoch,
@@ -238,6 +245,7 @@ def run_train_qsea(config: dict[str, Any], gate_mode: str | None = None) -> None
                     "tuned_gate_r_threshold": result.extra.get("tuned_gate_r_threshold", 0.0),
                     "use_linear_skip": use_linear_skip,
                     "gate_r_confidence_features": (gate_r_confidence_features and mode == "two_gate"),
+                    "mask_temperature": mask_temperature,
                     "trainable_params": result.model.count_trainable_parameters(),
                     "dev_diagnostics": result.extra.get("dev_diagnostics", {}),
                     "history": result.history,

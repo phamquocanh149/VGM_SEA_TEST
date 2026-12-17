@@ -1,0 +1,125 @@
+experiment_name: qsea_mmarco_e5_full_colab_l4_v3_r128
+# Inherits exact paths & shared_corpus_shards from mmarco_e5_full_colab_l4_v2.yaml -> ZERO re-encoding required!
+output_dir: outputs/mmarco_e5_full_colab_l4
+mode: mmarco
+backbone: intfloat/multilingual-e5-large
+languages:
+  - vi
+  # - ja
+  # - ar
+seeds:
+  - 42
+  - 123
+  - 2026
+
+data:
+  dataset_name: unicamp-dl/mmarco
+  split_mode: "official_train_dev"
+  queries_split: dev.small
+  download_full_collection_tsv: true
+  n_train: 50000
+  n_dev: null
+  n_test: null
+  corpus_size: null
+  corpus_seed: 42
+  hard_negatives_k: 16
+  mine_top_k: 100
+  mine_min_rank: 5
+  mine_dev_for_diagnostics: true
+
+encoding:
+  device: cuda
+  dtype: float16
+  fp16_inference: true
+  fp16_autocast: true
+  autocast_dtype: bf16
+  batch_size_passages: 128
+  batch_size_queries: 256
+  max_length_query: 128
+  max_length_doc: 256
+  sharded: true
+  shard_size: 200000
+  resume: true
+  corpus_cache_dir: outputs/mmarco_e5_full_colab_l4/shared_corpus_shards
+  sync_dir: null
+  index_type: chunked_exact_gpu
+  search_doc_chunk_size: 100000
+
+stage_a:
+  rank: 128
+  rank_sweep:
+    - 8
+    - 16
+    - 32
+    - 64
+    - 128
+  use_mean_shift: true
+
+stage_b:
+  oracle_type: linear
+  oracle_types:
+    - linear
+    - cosine_greedy
+  max_k: null
+
+model:
+  hidden_dim: 256
+  dropout: 0.1
+  variant: single_gate
+  gate_modes:
+    - single_gate
+    - two_gate
+  use_linear_skip: true
+  init_linear_skip_ridge: true
+  ridge_skip_alpha: 10.0
+  init_gate_g_bias: 1.0
+  init_gate_r_bias: -1.5
+  gate_r_confidence_features: true
+  mask_temperature: 0.5
+  gate_threshold: 0.0
+  tune_gate_threshold: false
+  gate_threshold_grid: [0.0, 0.2, 0.4, 0.5, 0.6, 0.7, 0.8]
+  two_gate:
+    gate_g_threshold: 0.0
+    gate_r_threshold: 0.0
+    gate_g_threshold_grid: [0.0, 0.2, 0.4, 0.5, 0.6, 0.7, 0.8]
+    gate_r_threshold_grid: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+
+loss:
+  use_in_batch_negatives: true
+  temperature: 0.05
+  lambda_en: 0.3
+  lambda_coef: 96.0
+  lambda_sel: 0.5
+  sel_loss_mode: "gain_weighted_bce"
+  soft_sel_temp: 0.01
+  reg_mode: "residual_focused"
+  lambda_res: 0.5
+  lambda_shift: 0.15
+  sparsity_mode: "target_density"
+  target_mask_density: 0.58
+  eta_sparsity: 4.0
+  lambda_regret: 2.0
+  regret_margin: 0.02
+  lambda_reg: 0.5
+  lambda_margin: 0.0
+
+training:
+  lr: 0.0002
+  min_lr: 0.00001
+  lr_scheduler: "cosine"
+  grad_clip_norm: 1.0
+  weight_decay: 0.01
+  batch_size: 128
+  warmup_epochs: 5
+  joint_epochs: 20
+  early_stopping_patience: 5
+  show_progress: false
+  primary_metric: mrr@10
+  device: cuda
+
+evaluation:
+  top_k: 100
+  n_bootstrap: 10000
+  harm_delta: 0.0
+  alpha: 0.05
